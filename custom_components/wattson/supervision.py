@@ -138,6 +138,13 @@ class SiteSupervisor:
                   and self.battery_goals[key]["target_soc_pct"] != goal["target_soc_pct"]):
                 self.battery_goals[key]["target_soc_pct"] = goal["target_soc_pct"]
                 self.dirty = True
+            recorded = self.battery_goals.get(key)
+            if recorded is not None and recorded["state"] == "pending":
+                details = {name: goal[name] for name in ("expected_soc_pct", "feasible",
+                           "shortfall_reason") if name in goal}
+                if any(recorded.get(name) != value for name, value in details.items()):
+                    recorded.update(details)
+                    self.dirty = True
         for key, goal in self.battery_goals.items():
             deadline = datetime.fromisoformat(key).timestamp()
             if goal["state"] == "pending" and stamp >= deadline:

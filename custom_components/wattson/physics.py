@@ -15,6 +15,8 @@ class BatteryFlow:
     import_kwh: float
     export_kwh: float
     drawn_kwh: float
+    charge_ac_kwh: float = 0.0
+    curtailed_kwh: float = 0.0
 
 
 def battery_rate_kwh(current_a: float) -> float:
@@ -58,6 +60,7 @@ class BatteryPhysics:
         stored += self.stored(intake)
         left -= intake
         drawn = 0.0
+        grid_input = 0.0
         if grid_charge:
             grid_input = self.charge_input(
                 max(0.0, grid_charge_rate_kw)*duration_hours,
@@ -74,7 +77,22 @@ class BatteryPhysics:
             drawn = self.drawn(delivered)
             stored -= drawn
             imported = protected_import+deficit-delivered
-        return BatteryFlow(stored, imported, left if sell else 0.0, drawn)
+        return BatteryFlow(stored, imported, left if sell else 0.0, drawn,
+                           intake + grid_input, 0.0 if sell else left)
+
+    def policy_flow(self, *, stored_kwh, pv_kwh, load_kwh, ev_kwh,
+                    protect_ev, floor_pct, target_pct, capacity_kwh, max_soc,
+                    charge_rate_kw, discharge_rate_kw, grid_charge_rate_kw,
+                    duration_hours, grid_charge, sell):
+        """Integrate the native 5-point Deye policy, not the optimizer's SOC label."""
+        floor = min(max_soc, math.ceil(floor_pct / 5 - 1e-9) * 5)
+        target = math.floor(min(max_soc, target_pct) / 5 + 1e-9) * 5
+        return self.flow(stored_kwh=stored_kwh, pv_kwh=pv_kwh, load_kwh=load_kwh,
+            ev_kwh=ev_kwh, protect_ev=protect_ev, floor_kwh=capacity_kwh * floor / 100,
+            ceiling_kwh=capacity_kwh * max_soc / 100, charge_rate_kw=charge_rate_kw,
+            discharge_rate_kw=discharge_rate_kw, grid_charge_rate_kw=grid_charge_rate_kw,
+            duration_hours=duration_hours, grid_charge=grid_charge,
+            charge_target_kwh=capacity_kwh * target / 100, sell=sell)
 
 
 DEFAULT_PHYSICS = BatteryPhysics()

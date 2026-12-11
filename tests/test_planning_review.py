@@ -12,9 +12,49 @@ horizon = importlib.import_module("wattson.horizon")
 optimizer = importlib.import_module("wattson.optimizer")
 energy = importlib.import_module("wattson.ev_schedule")
 shadow = importlib.import_module("wattson.forecast_shadow")
+validation = importlib.import_module("wattson.load_validation")
+joint = importlib.import_module("wattson.joint_dispatch")
+meter = importlib.import_module("wattson.ev_energy")
 
 
 class PlanningReviewTests(unittest.TestCase):
+    def test_load_validation_is_as_issued_and_only_grades_complete_hours(self):
+        state, _ = fixture()
+        start = state.timestamp + timedelta(hours=1)
+        key = start.isoformat()
+        journal = validation.LoadValidation()
+        journal.issue(state.timestamp, {key: 700}, {key: 1000}, lambda _: 500)
+        journal.issue(state.timestamp, {key: 900}, {key: 1100}, lambda _: 800)
+        restored = validation.LoadValidation(journal.as_list())
+        restored.observe([(start, 900)], start + timedelta(minutes=59))
+        self.assertEqual({}, restored.status())
+        restored.observe([(start, 900)], start + timedelta(hours=2))
+        self.assertEqual(200, restored.status()["all"]["mae_w"])
+        self.assertEqual(400, restored.status()["all"]["baseline_mae_w"])
+        self.assertEqual(1, restored.status()["all"]["p90_coverage"])
+
+    def test_ev_observed_ac_budget_persists_without_second_loss_factor(self):
+        model = meter.EvEnergyMeter(ac_kwh_per_pct=.75, learned=True,
+                                    ac_rate_samples=[.74, .75, .77, .78])
+        restored = meter.EvEnergyMeter.restore(model.as_dict())
+        self.assertAlmostEqual(.78 * 1.03, restored.coverage_rate)
+        state, _ = fixture()
+        state = replace(state, ev_soc_pct=60, ev_ac_kwh_per_pct=.75,
+                        ev_coverage_kwh_per_pct=restored.coverage_rate)
+        plan = energy.energy_schedule(state, ev_target_soc=70, ev_ready_hour=10)
+        self.assertAlmostEqual(10 * restored.coverage_rate, plan["required_kwh"], delta=.001)
+
+    def test_joint_optimizer_does_not_authorize_estimated_price_or_gap(self):
+        state, _ = fixture(count=5)
+        state = replace(state, price_slots=[
+            replace(state.price_slots[0], estimated=True, total_import_price=-3),
+            *state.price_slots[2:]])
+        plan = joint.build_joint_plan(state, target_pct=100, capacity_kwh=10,
+                                     min_soc=15, max_soc=100)
+        self.assertEqual(1, len(plan.slots))
+        self.assertFalse(plan.slots[0].grid_charge)
+        self.assertFalse(plan.peak_charge_goals)
+
     def test_contiguous_peak_starts_before_noon_and_stays_released(self):
         state, base = fixture(soc=28)
         prices = [replace(p, total_import_price=4 if 7 <= p.start.hour <= 20 else 1)

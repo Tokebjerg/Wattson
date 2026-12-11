@@ -136,6 +136,10 @@ class SiteSupervisionMixin:
             and not self.battery_contended
             and self.mapping.battery_power_entity not in state.stale_entities)
         feedback = self.battery_feedback
+        data_fault = bool(state.stale_required_entities or state.missing_entities
+                          or not state.inverter_online)
+        observations["planning_data_fault"] = Observation(
+            data_fault, "site", "alert", "Required site telemetry is missing or stale", 300)
         observations["battery_discharge_blocked"] = Observation(
             (True if feedback.get("problem") else False if feedback.get("state") == "discharging" else None)
             if battery_enabled else None, "site", "battery_reassert",
@@ -168,9 +172,15 @@ class SiteSupervisionMixin:
             goal_scope = f"{scope}:{overview.get('deadline')}"
             verified_goal = bool(overview and not overview.get("waiting_for_vehicle_data")
                                  and not overview.get("preview"))
+            capacity_shortfall = float(overview.get("remaining_unserved_kwh") or 0)
+            published_shortfall = float(overview.get("published_unserved_kwh") or 0)
+            shortfall_kind = ("physical_capacity" if capacity_shortfall > .05 else
+                              "missing_published_prices" if published_shortfall > .05 else
+                              "deadline_expired" if overview.get("overdue") else "none")
             observations["ev_deadline_shortfall"] = Observation(
                 overview.get("feasible") is False if ev_enabled and verified_goal else None,
-                goal_scope, "replan", f"remaining_unserved_kwh={overview.get('remaining_unserved_kwh')}", 0)
+                f"{goal_scope}:{shortfall_kind}", "alert",
+                f"{shortfall_kind}; remaining_unserved_kwh={capacity_shortfall:.2f}", 0)
             minimum = state.ev_soc_pct is not None and state.ev_soc_pct < self.ev_min_soc
             cheaper = (cheaper_allocation(state, overview) if ev_enabled and verified_goal
                        and not minimum and self.ev_override == EV_OVERRIDE_AUTO else None)

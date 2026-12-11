@@ -178,7 +178,7 @@ class EvSessionContext:
             baseline = self.energy.delivered_kwh if soc is not None else 0.0
             # Reserve one extra 15-minute full-power offer for taper/completion.
             # Only a new vehicle observation can revise this persistent ceiling.
-            self.full_goal_limit_kwh = baseline + max(0.0, gap) * self.energy.ac_kwh_per_pct * 1.1 + nominal_kw * 0.25
+            self.full_goal_limit_kwh = baseline + max(0.0, gap) * self.energy.coverage_rate + nominal_kw * 0.25
             self.full_goal_anchor_at = anchor
             self.dirty = True
 

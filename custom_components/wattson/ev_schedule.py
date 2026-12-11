@@ -34,6 +34,7 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
     deadline = state.ev_deadline or next_deadline(now, int(ev_ready_hour))
     nominal_kw = max(0.0, ev_max_amps * 230 * 3 / 1000)
     per_pct = state.ev_ac_kwh_per_pct or nominal_kw / max(1.0, ev_charge_speed_pct_h)
+    coverage = state.ev_coverage_kwh_per_pct or soc_energy_budget(1, per_pct)
     soc = state.ev_soc_pct
     if soc is not None and ev_minimum_recovery_complete:
         soc = max(soc, ev_min_soc)
@@ -60,7 +61,7 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
                 "power_kw": 0, "selected_hours": 0, "preview": not connected,
                 "plan_kind": "waiting" if connected else "preview"}
     if soc is not None and target > 0:
-        required = soc_energy_budget(target - soc, per_pct)
+        required = max(0.0, target - soc) * coverage
         note = f"Metered estimate {soc:.1f}% -> {target:.0f}%"
     elif full_goal and not budget_only:
         required = 0.0
@@ -76,7 +77,7 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
         if budget_only:
             limit = state.ev_unknown_budget_kwh if state.ev_unknown_budget_kwh is not None else ev_required_hours * nominal_kw
         if limit is None:
-            limit = (metered + required if soc is not None else 100 * per_pct * 1.1) + nominal_kw * 0.25
+            limit = (metered + required if soc is not None else 100 * coverage) + nominal_kw * 0.25
         available = max(0.0, limit - metered)
         confirmation_exhausted = available <= 0.001 and not goal_confirmed
         # A measured AC/SOC anchor allows a smaller completion allowance for
@@ -124,6 +125,8 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
         # A known low-power session needs more completion time: its late taper
         # cannot be recovered with an 11 kW offer before the departure deadline.
         tail_rate = 0.6 if (state.ev_full_power_kw or nominal_kw) <= 4.3 else 0.85
+        if state.ev_taper_power_kw and expected_power_kw > 0:
+            tail_rate = max(.25, min(tail_rate, state.ev_taper_power_kw / expected_power_kw))
         power_kw /= 1 + tail_fraction * (1 / tail_rate - 1)
     slots = sorted(state.price_slots, key=lambda s: s.start.timestamp())
     windows = []
@@ -138,7 +141,7 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
             windows.append([slot, start, end, 0.0])
     minimum_kwh = 0.0
     if soc is not None and soc < ev_min_soc and not ev_minimum_recovery_complete:
-        minimum_kwh = min(required, soc_energy_budget(ev_min_soc - soc, per_pct))
+        minimum_kwh = min(required, (ev_min_soc - soc) * coverage)
     remaining = required
     # Minimum recovery wins over cost, exactly as it does in live control.
     for window in windows:
@@ -165,7 +168,7 @@ def energy_schedule(state, *, ev_required_hours=4, ev_ready_hour=-1,
         stamp = lambda ts: datetime.fromtimestamp(ts, timezone.utc).astimezone(now.tzinfo).isoformat()
         before = projected
         if projected is not None:
-            projected = min(target or 100, projected + allocation / (per_pct * 1.1))
+            projected = min(target or 100, projected + allocation / coverage)
         item = {"hour": slot.start.isoformat(), "price": round(slot.total_import_price, 3),
                 "duration_minutes": slot.duration_minutes,
                 "charge": charge, "estimated": bool(slot.estimated),

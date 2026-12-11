@@ -3,6 +3,13 @@ and Easee EV charging control. It combines live telemetry, day-ahead prices,
 solar forecasts and learned house load while keeping the two actuators in
 independent fault domains.
 
+Version 0.35.0 adds a whole-horizon joint dispatch candidate in shadow mode.
+It evaluates native action alternatives with P50 economics and downside
+deadline constraints in a single search, and does not authorize device writes.
+Load forecast diagnostics compare fixed, as-issued predictions with completed
+Recorder hours. EV energy coverage and taper measurements remain session-scoped.
+See the release checks in `docs/wattson/planning_release_gate.md`.
+
 Version 0.34.0 targets a full battery before the first qualifying afternoon
 peak, or before the morning start if the expensive periods are contiguous.
 Storage is released to the configured minimum throughout that peak; an expired

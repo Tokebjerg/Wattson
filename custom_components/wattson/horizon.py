@@ -182,12 +182,13 @@ def _normalize_price_intervals(slots):
 def build_forecast_price_slots(hass: Any, buy_entity: str | None) -> list[PriceSlot]:
     """Provider forecasts are shadow-only; published prices always win."""
     attrs = _attrs(hass, buy_entity)
-    published = {_parse_dt(row.get("hour")) for row in _raw_points(attrs)}
+    published = {p.timestamp() for row in _raw_points(attrs)
+                 if (p := _parse_dt(row.get("hour"))) is not None}
     result = {}
     rows = attrs.get("forecast")
     for row, start, duration in _price_rows(rows if isinstance(rows, list) else []):
         price = finite_number(row.get("price"))
-        if start is None or start in published or price is None:
+        if start.timestamp() in published or price is None:
             continue
         tariff = _hourly_tariff(attrs.get("tariffs"), start.hour) + _flat_tariff_total(attrs.get("tariffs"))
         total = price if _raw_prices_include_tariffs(attrs) else price + tariff
@@ -232,7 +233,7 @@ def _export_value_index(sell_attrs: dict[str, Any]) -> dict[datetime, float]:
         if start is None:
             continue
         try:
-            index[start] = float(item["price"])
+            index[utc_instant(start)] = float(item["price"])
         except (TypeError, ValueError, KeyError):
             continue
     return index
@@ -271,7 +272,7 @@ def build_price_slots(hass: Any, buy_entity: str | None, sell_entity: str | None
         else:
             spot = provider_price
             total_import_price = spot + tariff
-        export_value = export_index.get(start)
+        export_value = export_index.get(utc_instant(start))
         if export_value is not None and not math.isfinite(export_value):
             export_value = None
         slots.append(

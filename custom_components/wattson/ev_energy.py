@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from math import isfinite
+from math import ceil, isfinite
 from typing import Any
 
 
@@ -29,6 +29,9 @@ class EvEnergyMeter:
     readings: list[list] = field(default_factory=list)
     full_offer_seconds: float = 0.0
     last_active_at: str | None = None
+    ac_rate_samples: list[float] = field(default_factory=list)
+    taper_power_kw: float | None = None
+    taper_samples: int = 0
 
     def observe(self, *, now: datetime, counter_kwh: float | None,
                 power_w: float | None, telemetry_fresh: bool,
@@ -87,7 +90,15 @@ class EvEnergyMeter:
             stable = abs(power - previous_power) <= max(250, power * 0.1)
             self.full_offer_seconds = self.full_offer_seconds + elapsed if stable else 0.0
             if self.full_offer_seconds >= 300:
-                self.full_power_kw = power / 1000
+                # Do not train bulk power on the final portion of a session.
+                estimate = self.estimated_soc if soc_trusted else None
+                if estimate is not None and estimate >= 93:
+                    if power / 1000 <= self.full_power_kw:
+                        self.taper_power_kw = (power / 1000 if self.taper_power_kw is None
+                            else .85 * self.taper_power_kw + .15 * power / 1000)
+                        self.taper_samples += 1
+                else:
+                    self.full_power_kw = power / 1000
         else:
             self.full_offer_seconds = 0.0
             if power > 4300:
@@ -130,6 +141,7 @@ class EvEnergyMeter:
             if not pre_session_anchor and delta >= 3 and gained_energy >= 0.5:
                 observed = gained_energy / delta
                 if 0.35 <= observed <= 1.2:
+                    self.ac_rate_samples = (self.ac_rate_samples + [observed])[-16:]
                     self.ac_kwh_per_pct = max(self.ac_kwh_per_pct * 0.8 + observed * 0.2, observed)
                     self.learned = True
         self.anchor_soc = float(soc)
@@ -162,7 +174,15 @@ class EvEnergyMeter:
         # Losses/cold/taper cannot make the AC meter prove an exact battery SOC.
         # Reserve 10% of the metered gain until a new trustworthy API sample.
         return min(100.0, self.anchor_soc +
-                   (self.delivered_kwh - self.anchor_energy_kwh) / (self.ac_kwh_per_pct * 1.1))
+                   (self.delivered_kwh - self.anchor_energy_kwh) / self.coverage_rate)
+
+    @property
+    def coverage_rate(self) -> float:
+        if len(self.ac_rate_samples) < 4:
+            return self.ac_kwh_per_pct * 1.10
+        samples = sorted(self.ac_rate_samples)
+        p90 = samples[ceil(.9 * len(samples)) - 1]
+        return max(self.ac_kwh_per_pct * 1.05, p90 * 1.03)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self) | {"estimated_soc": self.estimated_soc,
@@ -177,6 +197,11 @@ class EvEnergyMeter:
             return cls()
         try:
             meter = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+            history = meter.ac_rate_samples if isinstance(meter.ac_rate_samples, list) else []
+            meter.ac_rate_samples = [v for v in history[-16:]
+                                     if isinstance(v, (int, float)) and .35 <= v <= 1.2]
+            if not isinstance(meter.taper_power_kw, (int, float)) or not 1 <= meter.taper_power_kw <= 22:
+                meter.taper_power_kw = None
             if meter.last_tick:
                 datetime.fromisoformat(meter.last_tick)
             if meter.anchor_at:

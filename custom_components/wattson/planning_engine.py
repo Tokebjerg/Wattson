@@ -16,6 +16,7 @@ from .planner import (
 from .optimizer import build_scenario_plan, score_schedule
 from .models import SiteState, DayPlan
 from .battery_goal import apply_peak_charge_goal
+from .joint_dispatch import build_joint_plan
 
 
 @dataclass(frozen=True)
@@ -70,7 +71,8 @@ class PlanningEngine:
             active = preserve_routine_discharge_commitments(request.previous, active)
         # A diagnostic candidate must not take down the incumbent.
         try:
-            scenario = build_scenario_plan(request.state, **request.scenario_options)
+            scenario = (build_scenario_plan(request.state, **request.scenario_options)
+                        if request.peak_charge_target_pct is None else None)
         except (ArithmeticError, ValueError):
             scenario = None
         candidate = (build_day_plan(request.state, **request.battery_options,
@@ -84,22 +86,23 @@ class PlanningEngine:
         if request.peak_charge_target_pct is not None:
             active = apply_peak_charge_goal(active, request.state,
                 target_pct=request.peak_charge_target_pct, **request.battery_options)
-            if candidate:
-                candidate = apply_peak_charge_goal(candidate, request.state,
-                    target_pct=request.peak_charge_target_pct, **request.battery_options)
             # Keep the existing stability rule only when there is no future
             # deadline that a post-optimization floor change can invalidate.
             if request.routine and not active.peak_charge_goals:
                 active = reproject_day_plan(preserve_routine_discharge_commitments(
                     request.previous, active), request.state, **request.battery_options)
-            if request.routine and candidate and not candidate.peak_charge_goals:
-                candidate = reproject_day_plan(preserve_routine_discharge_commitments(
-                    request.previous, candidate), request.state, **request.battery_options)
+            try:
+                candidate = build_joint_plan(request.state, target_pct=request.peak_charge_target_pct,
+                                             **request.battery_options)
+            except (ArithmeticError, ValueError):
+                candidate = None
         active_score = score_schedule(active.tasks, request.state, **request.score_options)
-        candidate_score = (score_schedule(candidate.tasks[:len(active.tasks)], request.state,
-                                         **request.score_options) if candidate else None)
+        same_intervals = candidate and [(t.start.timestamp(), t.duration_minutes) for t in candidate.tasks] == [
+            (t.start.timestamp(), t.duration_minutes) for t in active.tasks]
+        candidate_score = (score_schedule(candidate.tasks, request.state,
+                                         **request.score_options) if same_intervals else None)
         return PlanningResult(active, candidate, active_score, candidate_score,
-                              scenario.source if scenario else None, request)
+                              scenario.source if scenario else "joint_dispatch" if candidate else None, request)
 
     @staticmethod
     def preview(request: PlanningRequest) -> DayPlan | None:

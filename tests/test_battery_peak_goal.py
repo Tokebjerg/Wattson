@@ -268,7 +268,8 @@ class PeakGoalTests(unittest.TestCase):
             charge_rate_kwh_h=3.57, discharge_rate_kwh_h=3.57,
             grid_charge_rate_kwh_h=1.355, grid_charge_target_soc_pct=100)
         self.assertEqual(100, optimizer.score_realized_interval(**kwargs, peak_charge_goal=True).end_soc_pct)
-        self.assertEqual(98, optimizer.score_realized_interval(**kwargs).end_soc_pct)
+        # A 98% care cap compiles to the native 95% grid-charge target.
+        self.assertEqual(95, optimizer.score_realized_interval(**kwargs).end_soc_pct)
 
 
 class PeakGoalAlerts(unittest.IsolatedAsyncioTestCase):

@@ -1032,15 +1032,17 @@ def future_solar_surplus_kwh(slots, solar_by_start, load_hourly_w, after_start, 
     battery if we sell this surplus now instead of storing it. (Selling now only
     beats charging now when the battery can be refilled at a LOWER price later.)"""
     avg_load_w = (sum(load_hourly_w.values()) / len(load_hourly_w)) if load_hourly_w else 0.0
+    solar_by_start = {utc_instant(k): v for k, v in solar_by_start.items()}
     total = 0.0
     for slot in slots:
-        if slot.start <= after_start or slot.start.date() != after_start.date():
+        if (slot.start.timestamp() <= after_start.timestamp()
+                or slot.start.astimezone(after_start.tzinfo).date() != after_start.date()):
             continue
         if slot.total_import_price >= cheaper_than:
             continue
-        pv = solar_by_start.get(slot.start)
+        pv = solar_for_price_slot(solar_by_start, slot)
         solar_kwh = pv.pv_estimate_kwh if pv else 0.0
-        load_kwh = load_forecast_w(load_hourly_w, slot.start, avg_load_w) / 1000.0
+        load_kwh = load_forecast_w(load_hourly_w, slot.start, avg_load_w) / 1000.0 * slot.duration_minutes / 60
         total += max(0.0, solar_kwh - load_kwh)
     return total
 
@@ -1401,9 +1403,10 @@ def reproject_tasks_with_throttle(tasks, state, *, capacity_kwh, max_soc, charge
                 load_hourly_w=load_hourly_w, now=task.start, soc_pct=re_soc_pct,
                 max_soc_pct=max_soc, capacity_kwh=capacity_kwh)[0]
             if throttled:
-                deficit += max(0.0, intended - throttle_rate)
+                deficit += max(0.0, intended - throttle_rate * task.duration_minutes / 60)
             else:
-                deficit = max(0.0, deficit - max(0.0, min(surplus, charge_rate) - intended))
+                deficit = max(0.0, deficit - max(0.0,
+                    min(surplus, charge_rate * task.duration_minutes / 60) - intended))
         prev = orig
         out.append(replace(task, projected_soc_pct=round(max(0.0, orig - deficit) / capacity_kwh * 100.0)))
     return out
@@ -1464,27 +1467,27 @@ def peak_reserve_pct(
     if not peaks:
         return 0.0
     first_peak = min(s.start for s in peaks)
-    solar_by_start = {s.start: s for s in solar_slots}
+    solar_by_start = {utc_instant(s.start): s for s in solar_slots}
     ev_load_by_start = ev_load_by_start or {}
 
     def _solar(slot) -> float:
-        pv = solar_by_start.get(slot.start)
+        pv = solar_for_price_slot(solar_by_start, slot)
         if pv is None:
             return 0.0
         return pv.pv_estimate10_kwh if pv.pv_estimate10_kwh is not None else pv.pv_estimate_kwh
 
     def _house_load(slot) -> float:
-        return load_forecast_w(load_hourly_w, slot.start) / 1000.0
+        return load_forecast_w(load_hourly_w, slot.start) / 1000.0 * slot.duration_minutes / 60
 
     def _battery_deficit(slot) -> float:
         house = _house_load(slot)
         ev = max(0.0, ev_load_by_start.get(slot.start, 0.0))
-        protected_load = house if ev_battery_protected else house + ev
-        return max(0.0, protected_load - _solar(slot))
+        _, deficit, protected = demand_split(_solar(slot), house + ev, ev, ev_battery_protected)
+        return deficit - protected
 
     rate_cap = discharge_rate_kwh if discharge_rate_kwh is not None else battery_rate_kwh(70.0)
     reserve_kwh = sum(
-        min(_battery_deficit(s), rate_cap) for s in peaks
+        min(_battery_deficit(s), rate_cap * s.duration_minutes / 60) for s in peaks
     )
     refill_before = sum(max(
         0.0,
@@ -1510,7 +1513,7 @@ def peak_reserve_pct(
     # frozen-at-95% morning on low-solar winter days (2026-02-10, the single
     # biggest backtest headroom ~5 kr) while regressing none.
     free_refill_hours = sum(
-        1 for s in later
+        s.duration_minutes / 60 for s in later
         if s.start < first_peak
         and not bool(getattr(s, "estimated", False))
         and s.total_import_price < NEGATIVE_IMPORT_ABSORB_THRESHOLD
@@ -3264,12 +3267,12 @@ def reproject_day_plan(plan: DayPlan, state: SiteState, *, capacity_kwh: float,
         target_pct = max_soc if task.total_import_price < 0 or slot.peak_charge_goal else min(max_soc, battery_care_soc)
         if task.grid_charge_target_soc_pct is not None:
             target_pct = min(target_pct, task.grid_charge_target_soc_pct)
-        flow = DEFAULT_PHYSICS.flow(stored_kwh=stored,
+        flow = DEFAULT_PHYSICS.policy_flow(stored_kwh=stored,
             pv_kwh=max(0, task.pv_estimate_kwh or 0) * fraction,
             load_kwh=max(0, task.load_estimate_kwh or 0) * fraction,
             ev_kwh=max(0, task.ev_load_estimate_kwh or 0) * fraction,
-            protect_ev=ev_battery_protected, floor_kwh=reserve.floor_pct * capacity / 100,
-            ceiling_kwh=max_soc * capacity / 100,
+            protect_ev=ev_battery_protected, floor_pct=reserve.floor_pct,
+            capacity_kwh=capacity, max_soc=max_soc,
             charge_rate_kw=min(battery_rate_kwh(charge_a),
                 physical_charge_rate_kw if physical_charge_rate_kw is not None else math.inf),
             discharge_rate_kw=min(battery_rate_kwh(discharge_current_a),
@@ -3277,7 +3280,7 @@ def reproject_day_plan(plan: DayPlan, state: SiteState, *, capacity_kwh: float,
             grid_charge_rate_kw=(grid_charge_rate_kwh if grid_charge_rate_kwh is not None
                                  else SCHEDULE_GRID_CHARGE_RATE_KWH),
             duration_hours=remaining, grid_charge=slot.grid_charge,
-            charge_target_kwh=target_pct * capacity / 100, sell=slot.sell)
+            target_pct=target_pct, sell=slot.sell)
         stored = flow.stored_kwh
         projected = round(stored / capacity * 100, 3)
         tasks.append(replace(task, projected_soc_pct=projected, tou_floor_pct=reserve.floor_pct,

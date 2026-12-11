@@ -70,6 +70,23 @@ class ForecastShadow:
             return {"paired": len(rows),
                     "mae": sum(abs(r["actual"]-r["predicted"]) for r in rows) / len(rows) if rows else None,
                     "baseline_mae": sum(abs(r["actual"]-r["copy_day_baseline"]) for r in rows) / len(rows) if rows else None}
+        def cheap_window_score(rows):
+            days = {}
+            for row in rows:
+                date = row["start"][:10]
+                days.setdefault(date, []).append(row)
+            results = []
+            for day in days.values():
+                if len(day) < 12:
+                    continue
+                count = max(1, len(day) // 4)
+                best = sum(r["actual"] for r in sorted(day, key=lambda r: r["actual"])[:count])
+                predicted = sum(r["actual"] for r in sorted(day, key=lambda r: r["predicted"])[:count])
+                baseline = sum(r["actual"] for r in sorted(day, key=lambda r: r["copy_day_baseline"])[:count])
+                results.append(((predicted-best)/count, (baseline-best)/count))
+            return {"delivery_days": len(results),
+                    "selection_regret_kr_per_kwh": sum(a for a, _ in results) / len(results) if results else None,
+                    "baseline_regret_kr_per_kwh": sum(b for _, b in results) / len(results) if results else None}
         return {"mode": "observe_only", "observations": len(self.rows), "evaluated": len(evaluated),
                 "uncertainty": "empirical" if len(errors) >= 20 else "uncalibrated",
                 "error_p10": errors[int((len(errors)-1)*.1)] if len(errors) >= 20 else None,
@@ -78,6 +95,6 @@ class ForecastShadow:
                 "paired_mae": paired_score(paired)["mae"],
                 "baseline_mae": paired_score(paired)["baseline_mae"],
                 "paired": len(paired),
-                "by_lead_hours": {str(LEAD_BANDS_HOURS[band]): paired_score(
-                    [r for r in rows if r.get("copy_day_baseline") is not None])
-                    for band, rows in groups.items()}}
+                "by_lead_hours": {str(LEAD_BANDS_HOURS[band]): paired_score(rows) | cheap_window_score(rows)
+                    for band, group in groups.items()
+                    if (rows := [r for r in group if r.get("copy_day_baseline") is not None])}}

@@ -7,7 +7,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "wattson"
 NAME = "Wattson"
-INTEGRATION_VERSION = "0.34.0"
+INTEGRATION_VERSION = "0.35.0"
 
 PLATFORMS = [
     Platform.SENSOR,

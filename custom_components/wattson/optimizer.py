@@ -247,13 +247,13 @@ def score_schedule(
                         task.grid_charge_target_soc_pct / 100.0 * capacity))
                 sellable = (bool(task.sell) if task.sell is not None
                             else task.action not in {"LIMIT_EXPORT", "GRID_CHARGE"})
-                flow = physics.flow(
+                flow = physics.policy_flow(
                     stored_kwh=soc, pv_kwh=solar_kwh, load_kwh=house_kwh+ev_kwh,
                     ev_kwh=ev_kwh, protect_ev=ev_battery_protected,
-                    floor_kwh=task_floor_kwh, ceiling_kwh=max_kwh,
+                    floor_pct=task_floor_kwh * 100 / capacity, max_soc=max_soc, capacity_kwh=capacity,
                     charge_rate_kw=task_charge_rate, discharge_rate_kw=discharge_rate_kwh_h,
                     grid_charge_rate_kw=grid_charge_rate_kwh_h, duration_hours=interval_h,
-                    grid_charge=task.action == "GRID_CHARGE", charge_target_kwh=target,
+                    grid_charge=task.action == "GRID_CHARGE" and not price.estimated, target_pct=target * 100 / capacity,
                     sell=sellable and (price.export_value or 0.0) > 0.0,
                 )
                 soc = flow.stored_kwh
@@ -463,12 +463,13 @@ def score_realized_interval(
         target = min(target, max(min_soc / 100.0 * capacity,
                                 grid_charge_target_soc_pct / 100.0 * capacity))
     sell_enabled = bool(sell) if sell is not None else action not in {"LIMIT_EXPORT", "GRID_CHARGE"}
-    flow = DEFAULT_PHYSICS.flow(
+    flow = DEFAULT_PHYSICS.policy_flow(
         stored_kwh=soc, pv_kwh=pv_kwh, load_kwh=load_kwh, ev_kwh=ev_kwh,
-        protect_ev=ev_battery_protected, floor_kwh=floor, ceiling_kwh=ceiling,
+        protect_ev=ev_battery_protected, floor_pct=floor * 100 / capacity,
+        capacity_kwh=capacity, max_soc=max_soc,
         charge_rate_kw=physical_charge_rate, discharge_rate_kw=discharge_rate_kwh_h,
         grid_charge_rate_kw=grid_charge_rate_kwh_h, duration_hours=duration_hours,
-        grid_charge=action == "GRID_CHARGE", charge_target_kwh=target,
+        grid_charge=action == "GRID_CHARGE", target_pct=target * 100 / capacity,
         sell=sell_enabled and export_price > 0,
     )
     soc, imported, exported = flow.stored_kwh, flow.import_kwh, flow.export_kwh

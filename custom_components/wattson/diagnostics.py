@@ -25,6 +25,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
             "battery_feedback": coordinator.battery_feedback,
             "battery_peak_charge_goals": coordinator.battery_peak_charge_goals,
             "load_profile": coordinator.load_profile,
+            "load_forecast_validation": coordinator._load_validation.status(),
             "price_forecast_shadow": {
                 **coordinator._snapshot_builder.forecast_shadow.status(),
                 "mode": "observe_only",
@@ -46,6 +47,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
             "tick_metrics": coordinator.tick_metrics,
             "decision_traces": coordinator._decision_traces.as_list(),
             "optimizer": coordinator._decision_ledger.as_dict(),
+            "joint_dispatch_shadow": getattr(coordinator, "_joint_plan_shadow", None),
             "replay_archive": coordinator._decision_archive.as_dict(),
             "background": coordinator.background.as_dict(),
             "accounting": coordinator.accounting.status(),

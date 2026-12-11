@@ -232,6 +232,7 @@ from .ev_actuation import runtime_field
 from .accounting import AccountingState
 from .commands import CommandActions, CommandFailure
 from .decision_archive import DecisionArchive
+from .load_validation import LoadValidation
 from .reserve import expensive_peak, resolve_reserve
 from .deye_compiler import compile_battery_plan
 from .observations import power_factor, raw_load_includes_ev
@@ -782,10 +783,12 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             self._decision_archive.flush(),
             self._async_save_site_supervision(),
             self._forecast_shadow_store.async_save(self._snapshot_builder.forecast_shadow.rows),
+            self._load_validation_store.async_save(self._load_validation.as_list()),
         )
         results = await asyncio.gather(*(asyncio.wait_for(operation, 15) for operation in operations),
                                        return_exceptions=True)
-        for name, result in zip(("ev", "accounting", "decision_ledger", "replay_archive", "supervision", "price_forecast_shadow"), results):
+        for name, result in zip(("ev", "accounting", "decision_ledger", "replay_archive", "supervision",
+                                 "price_forecast_shadow", "load_validation"), results):
             if isinstance(result, Exception):
                 _LOGGER.error("Wattson could not flush %s on shutdown: %s", name, result)
 
@@ -959,6 +962,8 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
         self._site_supervision_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.site_supervision")
         self._accounting_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.accounting")
         self._forecast_shadow_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.price_forecast_shadow")
+        self._load_validation_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.load_validation")
+        self._load_validation = LoadValidation()
         self._decision_ledger_store = Store(
             hass, 1, f"{DOMAIN}.{entry.entry_id}.decision_ledger"
         )
@@ -1016,6 +1021,10 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
     async def async_startup(self) -> None:
         self.config_entry.async_on_unload(self.hass.bus.async_listen_once("homeassistant_stop", self.async_shutdown))
         await self._async_restore_site_supervision()
+        try:
+            self._load_validation = LoadValidation(await self._load_validation_store.async_load())
+        except Exception as err:
+            _LOGGER.warning("Cannot restore Wattson load validation: %s", err)
         try:
             rows = await self._forecast_shadow_store.async_load()
             if isinstance(rows, list):
@@ -1421,6 +1430,9 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                     except (TypeError, ValueError):
                         pass
                 seasonal_samples.append((dt_util.as_local(ts), mean))
+            if hasattr(self, "_load_validation"):
+                self._load_validation.observe(seasonal_samples, end)
+                self._load_validation_store.async_delay_save(self._load_validation.as_list, 5)
             profile = build_load_profile(
                 samples,
                 seasonal_samples=seasonal_samples or None,
@@ -1673,6 +1685,10 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
         if dt_hours <= 0.0 or dt_hours > VALUE_MAX_TICK_SECONDS / 3600.0:
             return
         slot = current_price_slot(state.price_slots, state.timestamp)
+        if (state.stale_required_entities or slot is None or slot.estimated
+                or getattr(state, "ev_stale_entities", ()) and getattr(self._ev_session, "connected", False)):
+            interval["invalid_feedback"] = True
+            return
         import_price = (
             slot.total_import_price
             if slot is not None
@@ -1685,15 +1701,17 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
         )
         interval["duration_hours"] += dt_hours
         interval["pv_kwh"] += max(0.0, state.pv_power_w) / 1000.0 * dt_hours
-        interval["load_kwh"] += max(0.0, state.load_power_w) / 1000.0 * dt_hours
-        interval["ev_kwh"] += max(0.0, state.easee_power_w or 0.0) / 1000.0 * dt_hours
+        ev_w = max(0.0, state.easee_power_w or 0.0)
+        interval["load_kwh"] += (max(0.0, state.load_power_w) +
+                                  (0 if state.load_includes_ev else ev_w)) / 1000.0 * dt_hours
+        interval["ev_kwh"] += ev_w / 1000.0 * dt_hours
         interval["import_price_hours"] += import_price * dt_hours
         interval["export_price_hours"] += export_price * dt_hours
 
     def _finish_optimizer_interval(self) -> dict[str, Any] | None:
         interval = self._optimizer_interval
         self._optimizer_interval = None
-        if interval is None or interval.get("duration_hours", 0.0) < 0.10:
+        if interval is None or interval.get("invalid_feedback") or interval.get("duration_hours", 0.0) < 0.10:
             return None
         duration = float(interval["duration_hours"])
         common = {
@@ -1803,8 +1821,9 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             minimum_mode_enabled=self.ev_mode == EV_MODE_SCHEDULED_CHEAPEST,
             soc_pct=self.site_state.ev_soc_pct,
             minimum_soc_pct=self.ev_min_soc,
-            charge_speed_pct_h=(ev_max_amps * 0.69 / (self.site_state.ev_ac_kwh_per_pct * 1.1)
-                                if self.site_state.ev_ac_kwh_per_pct else ev_charge_speed_pct_h),
+            charge_speed_pct_h=(ev_max_amps * 0.69 / (
+                self.site_state.ev_coverage_kwh_per_pct or self.site_state.ev_ac_kwh_per_pct * 1.1)
+                if self.site_state.ev_ac_kwh_per_pct else ev_charge_speed_pct_h),
             max_amps=ev_max_amps,
             power_w=(self.site_state.easee_power_w if self.mapping.easee_power_entity
                      not in self.site_state.ev_stale_entities else None),
@@ -3616,6 +3635,9 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
         if niro_capacity and not session.single_phase_locked:
             capacity_learning &= bool(state.easee_power_w is not None
                                       and state.easee_power_w >= max_amps * 690 * .85)
+        taper_learning = bool(niro_capacity and fresh_sample and not phase_fault
+                              and capacity_soc is not None and capacity_soc >= 93
+                              and not session.single_phase_locked)
         session.energy.observe(now=now, counter_kwh=state.easee_session_kwh,
             power_w=state.easee_power_w, telemetry_fresh=power_fresh,
             counter_fresh=counter_fresh,
@@ -3623,7 +3645,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             nominal_kwh_per_pct=max_amps * 0.69 / max(1.0, speed),
             max_power_kw=max_amps * 0.69,
             session_started_at=session.started_at,
-            full_offer=(capacity_learning
+            full_offer=((capacity_learning or taper_learning)
                         and self.ev_mode in {EV_MODE_FULL_SPEED, EV_MODE_SCHEDULED_CHEAPEST, EV_MODE_SCHEDULED}
                         and self._last_ev_amps == max_amps
                         and self._last_ev_currents == (max_amps,) * 3
@@ -3671,6 +3693,8 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                            "energy_budget" if other_vehicle else "awaiting_vehicle_data"),
             ev_ac_kwh_per_pct=session.energy.ac_kwh_per_pct,
             ev_energy_rate_learned=session.energy.learned,
+            ev_coverage_kwh_per_pct=session.energy.coverage_rate,
+            ev_taper_power_kw=session.energy.taper_power_kw if session.energy.taper_samples >= 3 else None,
             ev_full_power_kw=full_power_kw,
             ev_session_delivered_kwh=session.energy.delivered_kwh,
             ev_unknown_budget_kwh=self.ev_energy_request_kwh,
@@ -4644,6 +4668,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
 
                 self._optimizer_selected_engine = "incumbent"
                 self._optimizer_candidate_source = _candidate.source if _candidate else None
+                self._joint_plan_shadow = _candidate_day_plan if _bundle.candidate_source == "joint_dispatch" else None
                 self._optimizer_active_score = _active_score
                 self._optimizer_candidate_score = _candidate_score
                 if _candidate_score is not None:
@@ -4696,6 +4721,8 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                                 "previous_plan": _bundle.request.previous,
                                 "routine": _bundle.request.routine,
                                 "peak_charge_target_pct": _bundle.request.peak_charge_target_pct,
+                                "incumbent_goals": _active_day_plan.peak_charge_goals,
+                                "candidate_goals": _candidate_day_plan.peak_charge_goals,
                                 "battery_mode": self.battery_mode,
                                 "min_soc": _min_soc,
                                 "max_soc": _max_soc,
@@ -4734,6 +4761,13 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                     self._decision_ledger_store.async_delay_save(self._decision_ledger.as_dict, 5)
 
                 self._day_plan = _active_day_plan
+                if self.load_profile and hasattr(self, "_load_validation"):
+                    baseline = self.load_profile.hourly_w
+                    self._load_validation.issue(_bundle.request.state.timestamp,
+                        _bundle.request.battery_options.get("load_hourly_w"),
+                        _bundle.request.battery_options.get("reserve_load_by_start_w"),
+                        lambda local: baseline.get(local.hour, 0.0))
+                    self._load_validation_store.async_delay_save(self._load_validation.as_list, 5)
                 self._day_plan_fp = _plan_fp
                 self._last_replan_at = _now_local
                 self._last_replan_reason = _replan_reason

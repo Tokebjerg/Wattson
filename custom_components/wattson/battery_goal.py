@@ -85,19 +85,18 @@ def apply_peak_charge_goal(plan: DayPlan, state: SiteState, *, target_pct: float
         while remaining > 1e-9:
             interval = min(.25, remaining)
             fraction = interval / duration
-            result = DEFAULT_PHYSICS.flow(stored_kwh=stored,
+            result = DEFAULT_PHYSICS.policy_flow(stored_kwh=stored,
                 pv_kwh=max(0.0, task.pv_estimate_kwh or 0) * fraction * solar_factor,
                 load_kwh=max(0.0, task.load_estimate_kwh or 0) * fraction,
                 ev_kwh=max(0.0, task.ev_load_estimate_kwh or 0) * fraction,
                 protect_ev=ev_battery_protected,
-                floor_kwh=capacity * slot.tou_floor_pct / 100,
-                ceiling_kwh=ceiling,
+                floor_pct=slot.tou_floor_pct, capacity_kwh=capacity, max_soc=max_soc,
                 charge_rate_kw=min(charge_kw, battery_rate_kwh(slot.charge_current_a)
                                    if slot.charge_current_a is not None else charge_kw),
                 discharge_rate_kw=discharge_kw, grid_charge_rate_kw=grid_kw,
                 duration_hours=interval, grid_charge=slot.grid_charge,
-                charge_target_kwh=capacity * min(slot.grid_charge_target_soc_pct or max_soc,
-                    max_soc if slot.peak_charge_goal or task.total_import_price < 0 else battery_care_soc) / 100,
+                target_pct=min(slot.grid_charge_target_soc_pct or max_soc,
+                    max_soc if slot.peak_charge_goal or task.total_import_price < 0 else battery_care_soc),
                 sell=slot.sell)
             stored = result.stored_kwh
             imported += result.import_kwh
