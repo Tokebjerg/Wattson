@@ -7,8 +7,10 @@ coordinator; everything here is deterministic and unit-testable.
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 from typing import Iterable
 
+from .horizon import utc_instant
 from .models import LoadProfile
 
 # Full confidence after this many days of observed data (SunMate ramps over ~3-4
@@ -51,7 +53,9 @@ def build_load_profile(
             if value is None:
                 continue
             try:
-                parsed_values.append((timestamp, float(value)))
+                watts = float(value)
+                if isfinite(watts) and watts >= 0:
+                    parsed_values.append((timestamp, watts))
             except (TypeError, ValueError):
                 continue
         return parsed_values
@@ -64,13 +68,13 @@ def build_load_profile(
     # hour, then learn across days. Recorder previously supplied one hourly mean;
     # feeding all 5-minute rows directly into the hourly median would overweight
     # long within-hour plateaus and alter the incumbent planner.
-    hourly_groups: dict[datetime, list[float]] = {}
+    hourly_groups: dict[datetime, tuple[datetime, list[float]]] = {}
     for timestamp, watts in parsed:
         hour_start = timestamp.replace(minute=0, second=0, microsecond=0)
-        hourly_groups.setdefault(hour_start, []).append(watts)
+        hourly_groups.setdefault(utc_instant(hour_start), (hour_start, []))[1].append(watts)
     hourly_parsed = [
         (timestamp, sum(values) / len(values))
-        for timestamp, values in hourly_groups.items()
+        for timestamp, values in hourly_groups.values()
         if values
     ]
     for timestamp, watts in hourly_parsed:
@@ -176,13 +180,13 @@ def build_load_profile(
     )
 
     seasonal_parsed = _parse(seasonal_samples or hourly_parsed)
-    seasonal_groups: dict[datetime, list[float]] = {}
+    seasonal_groups: dict[datetime, tuple[datetime, list[float]]] = {}
     for timestamp, watts in seasonal_parsed:
         hour_start = timestamp.replace(minute=0, second=0, microsecond=0)
-        seasonal_groups.setdefault(hour_start, []).append(watts)
+        seasonal_groups.setdefault(utc_instant(hour_start), (hour_start, []))[1].append(watts)
     seasonal_hourly_parsed = [
         (timestamp, sum(values) / len(values))
-        for timestamp, values in seasonal_groups.items()
+        for timestamp, values in seasonal_groups.values()
         if values
     ]
     seasonal_newest = max(
@@ -257,43 +261,28 @@ def build_load_profile(
         if value is None:
             continue
         try:
-            temp_by_hour[timestamp.replace(minute=0, second=0, microsecond=0)] = float(value)
+            temperature = float(value)
+            if isfinite(temperature) and -50 <= temperature <= 60:
+                temp_by_hour[utc_instant(timestamp.replace(minute=0, second=0, microsecond=0))] = temperature
         except (TypeError, ValueError):
             continue
-    paired: list[tuple[float, float]] = []
-    for timestamp, watts in seasonal_hourly_parsed:
-        temp = temp_by_hour.get(timestamp.replace(minute=0, second=0, microsecond=0))
-        season = LoadProfile.season_for(timestamp)
-        seasonal_day_map = (
-            seasonal_weekend_w
-            if timestamp.weekday() >= 5
-            else seasonal_weekday_w
-        )
-        baseline = None
-        if seasonal_day_counts.get(season, 0) >= 7:
-            baseline = seasonal_day_map.get(season, {}).get(
-                timestamp.hour,
-                seasonal_hourly_w.get(season, {}).get(timestamp.hour),
-            )
-        if baseline is None:
-            baseline = hourly_w.get(timestamp.hour)
-        if temp is not None and baseline is not None:
-            paired.append((temp, watts - baseline))
+    paired = sorted(((timestamp, watts, temp_by_hour[key])
+                     for timestamp, watts in seasonal_hourly_parsed
+                     if (key := utc_instant(timestamp)) in temp_by_hour),
+                    key=lambda row: row[0].timestamp())
     temp_reference: float | None = None
     temp_slope = 0.0
     if len(paired) >= 96:
-        ordered_t = sorted(t for t, _ in paired)
+        split = len(paired) * 3 // 4
+        training, validation = paired[:split], paired[split:]
+        base = build_load_profile([(at, watts) for at, watts, _ in training])
+        ordered_t = sorted(t for _, _, t in training)
         temp_reference = ordered_t[len(ordered_t) // 2]
-        xys = [(max(0.0, temp_reference - temp), residual) for temp, residual in paired]
-        denominator = sum(x * x for x, _ in xys)
-        if denominator > 1.0 and max(ordered_t) - min(ordered_t) >= 4.0:
-            # Negative/noisy slopes are unsafe and ignored. The upper bound keeps
-            # one heater event from predicting implausible multi-kW corrections.
-            temp_slope = max(0.0, min(500.0, sum(x * y for x, y in xys) / denominator))
-            # A cold-load model must beat the seasonal baseline on held-out
-            # recent observations before it can increase future energy demand.
-            split = len(xys) * 3 // 4
-            train, validation = xys[:split], xys[split:]
+        def residuals(rows):
+            return [(max(0.0, temp_reference - temp), watts - forecast_load_w(base, at))
+                    for at, watts, temp in rows]
+        if max(ordered_t) - min(ordered_t) >= 4.0:
+            train, validation = residuals(training), residuals(validation)
             train_denominator = sum(x * x for x, _ in train)
             fitted = max(0.0, min(500.0, sum(x*y for x, y in train) / train_denominator)) if train_denominator > 1 else 0.0
             baseline_error = sum(abs(y) for _, y in validation)

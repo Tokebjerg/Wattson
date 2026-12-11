@@ -28,6 +28,7 @@ class PlanningRequest:
     routine: bool
     peak_charge_target_pct: float | None = None
     forecast_slots: tuple = ()
+    solar_fingerprint: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -65,14 +66,18 @@ class PlanningEngine:
         active = build_day_plan(request.state, **request.battery_options)
         if active is None:
             return None
-        if request.routine:
+        if request.routine and request.peak_charge_target_pct is None:
             active = preserve_routine_discharge_commitments(request.previous, active)
-        scenario = build_scenario_plan(request.state, **request.scenario_options)
+        # A diagnostic candidate must not take down the incumbent.
+        try:
+            scenario = build_scenario_plan(request.state, **request.scenario_options)
+        except (ArithmeticError, ValueError):
+            scenario = None
         candidate = (build_day_plan(request.state, **request.battery_options,
                                    schedule_override=scenario.tasks) if scenario else None)
-        if candidate and request.routine:
+        if candidate and request.routine and request.peak_charge_target_pct is None:
             candidate = preserve_routine_discharge_commitments(request.previous, candidate)
-        if request.routine:
+        if request.routine and request.peak_charge_target_pct is None:
             active = reproject_day_plan(active, request.state, **request.battery_options)
             if candidate:
                 candidate = reproject_day_plan(candidate, request.state, **request.battery_options)
@@ -82,6 +87,14 @@ class PlanningEngine:
             if candidate:
                 candidate = apply_peak_charge_goal(candidate, request.state,
                     target_pct=request.peak_charge_target_pct, **request.battery_options)
+            # Keep the existing stability rule only when there is no future
+            # deadline that a post-optimization floor change can invalidate.
+            if request.routine and not active.peak_charge_goals:
+                active = reproject_day_plan(preserve_routine_discharge_commitments(
+                    request.previous, active), request.state, **request.battery_options)
+            if request.routine and candidate and not candidate.peak_charge_goals:
+                candidate = reproject_day_plan(preserve_routine_discharge_commitments(
+                    request.previous, candidate), request.state, **request.battery_options)
         active_score = score_schedule(active.tasks, request.state, **request.score_options)
         candidate_score = (score_schedule(candidate.tasks[:len(active.tasks)], request.state,
                                          **request.score_options) if candidate else None)

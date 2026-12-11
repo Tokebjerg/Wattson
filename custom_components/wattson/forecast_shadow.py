@@ -2,11 +2,19 @@
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 
+LEAD_BANDS_HOURS = (24, 48, 72, 96, 120, 144, 168, float("inf"))
+MAX_OBSERVATIONS = 30 * 100 * len(LEAD_BANDS_HOURS)
+
+
+def _lead_band(start, observed):
+    hours = (start.timestamp() - observed.timestamp()) / 3600
+    return next(i for i, limit in enumerate(LEAD_BANDS_HOURS) if hours < limit)
+
 
 class ForecastShadow:
     def __init__(self, rows=None):
         self.rows = []
-        for row in rows[-4096:] if isinstance(rows, list) else []:
+        for row in rows[-MAX_OBSERVATIONS:] if isinstance(rows, list) else []:
             try:
                 if not isinstance(row, dict):
                     continue
@@ -26,26 +34,50 @@ class ForecastShadow:
                 row["actual"] = real[row["start"]]
         cutoff = (now - timedelta(days=30)).timestamp()
         self.rows = [r for r in self.rows if datetime.fromisoformat(r["observed_at"]).timestamp() >= cutoff]
-        known = {(r["start"], r["predicted"]) for r in self.rows}
+        known = {(r["start"], _lead_band(datetime.fromisoformat(r["start"]),
+                                        datetime.fromisoformat(r["observed_at"]))) for r in self.rows}
+        latest = {}
+        for q in sorted(published, key=lambda x: x.start.timestamp()):
+            if not q.estimated and q.start.timestamp() <= now.timestamp():
+                latest[(q.start.hour, q.start.minute)] = q.total_import_price
         for p in forecasts:
             key = p.start.astimezone(timezone.utc).isoformat()
-            if p.start.timestamp() <= now.timestamp() or (key, p.total_import_price) in known:
+            identity = (key, _lead_band(p.start, now))
+            if p.start.timestamp() <= now.timestamp() or key in real or identity in known:
                 continue
-            previous = next((q.total_import_price for q in published if not q.estimated
-                             and q.start.hour == p.start.hour), None)
+            known.add(identity)
+            previous = latest.get((p.start.hour, p.start.minute))
             self.rows.append({"start": key, "predicted": p.total_import_price,
                               "observed_at": now.isoformat(), "provider_issued_at": None,
                               "copy_day_baseline": previous, "actual": None})
-        self.rows = self.rows[-4096:]
+        self.rows = self.rows[-MAX_OBSERVATIONS:]
 
     def status(self):
-        evaluated = [r for r in self.rows if r.get("actual") is not None]
+        unique = {}
+        for r in self.rows:
+            if r.get("actual") is not None:
+                # Legacy rows lacked fixed issue buckets. Use the first
+                # observation per delivery and lead band after restoring them.
+                band = _lead_band(datetime.fromisoformat(r["start"]), datetime.fromisoformat(r["observed_at"]))
+                unique.setdefault((r["start"], band), r)
+        evaluated = list(unique.values())
         errors = sorted(r["actual"] - r["predicted"] for r in evaluated)
+        groups = {}
+        for (_, band), row in unique.items():
+            groups.setdefault(band, []).append(row)
+        paired = [r for r in evaluated if r.get("copy_day_baseline") is not None]
+        def paired_score(rows):
+            return {"paired": len(rows),
+                    "mae": sum(abs(r["actual"]-r["predicted"]) for r in rows) / len(rows) if rows else None,
+                    "baseline_mae": sum(abs(r["actual"]-r["copy_day_baseline"]) for r in rows) / len(rows) if rows else None}
         return {"mode": "observe_only", "observations": len(self.rows), "evaluated": len(evaluated),
                 "uncertainty": "empirical" if len(errors) >= 20 else "uncalibrated",
                 "error_p10": errors[int((len(errors)-1)*.1)] if len(errors) >= 20 else None,
                 "error_p90": errors[int((len(errors)-1)*.9)] if len(errors) >= 20 else None,
-                "mae": sum(abs(e) for e in errors)/len(errors) if errors else None,
-                "baseline_mae": sum(abs(r["actual"]-r["copy_day_baseline"]) for r in evaluated
-                    if r["copy_day_baseline"] is not None) / max(1, sum(r["copy_day_baseline"] is not None for r in evaluated))
-                    if evaluated else None}
+                "mae": sum(abs(e) for e in errors) / len(errors) if errors else None,
+                "paired_mae": paired_score(paired)["mae"],
+                "baseline_mae": paired_score(paired)["baseline_mae"],
+                "paired": len(paired),
+                "by_lead_hours": {str(LEAD_BANDS_HOURS[band]): paired_score(
+                    [r for r in rows if r.get("copy_day_baseline") is not None])
+                    for band, rows in groups.items()}}

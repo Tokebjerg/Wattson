@@ -161,7 +161,8 @@ class PeakGoalTests(unittest.TestCase):
         self.assertFalse(goal["feasible"])
         self.assertLess(goal["expected_soc_pct"], 60)
         self.assertTrue(result.slots[0].grid_charge)
-        self.assertEqual(100, result.slots[0].grid_charge_target_soc_pct)
+        self.assertGreater(result.slots[0].grid_charge_target_soc_pct,
+                           goal["expected_soc_pct"])
         self.assertAlmostEqual(goal["expected_soc_pct"], independent_replay(state, result)[0]["soc"], delta=.001)
 
     def test_goal_does_not_move_after_peak_start(self):
@@ -295,7 +296,7 @@ class PeakGoalAlerts(unittest.IsolatedAsyncioTestCase):
         mod.WattsonCoordinator._update_battery_goal_alert(co, now+timedelta(hours=1, minutes=2))
         self.assertEqual(3, co._async_send_battery_goal_alert.await_count)
 
-    async def test_shortfall_reaches_existing_phone_notification_service(self):
+    async def test_shortfall_stays_in_home_assistant(self):
         mod = ws._coordinator_module()
         services = SimpleNamespace(async_call=AsyncMock(), has_service=lambda *_: True)
         co = SimpleNamespace(config_entry=SimpleNamespace(entry_id="test", data={},
@@ -303,8 +304,8 @@ class PeakGoalAlerts(unittest.IsolatedAsyncioTestCase):
         await mod.WattsonCoordinator._async_send_battery_goal_alert(co,
             dict(deadline="2026-11-01T17:00:00+01:00", target_soc_pct=100,
                  expected_soc_pct=65, shortfall_kwh=3.5))
-        self.assertEqual(2, services.async_call.await_count)
-        self.assertEqual(("notify", "phone"), services.async_call.await_args.args[:2])
+        self.assertEqual(1, services.async_call.await_count)
+        self.assertEqual(("persistent_notification", "create"), services.async_call.await_args.args[:2])
 
 
 if __name__ == "__main__":

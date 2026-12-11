@@ -276,6 +276,7 @@ class SiteState:
     ev_soc_source: str = "unavailable"
     ev_soc_data_reason: str | None = None
     ev_ac_kwh_per_pct: float | None = None
+    ev_energy_rate_learned: bool = False
     ev_full_power_kw: float | None = None
     ev_session_delivered_kwh: float = 0.0
     ev_unknown_budget_kwh: float | None = None

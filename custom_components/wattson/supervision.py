@@ -83,6 +83,8 @@ class SiteSupervisor:
             if stamp < self.observe_until or stamp - incident["active_since"] < observation.grace_seconds:
                 continue
             action = observation.action
+            if action == "alert" and incident["attempts"]:
+                continue
             if code == "ev_unwanted_charge" and stop_attempts >= 3:
                 action = "emergency_disable"
             cooldown = 1800 if action == "replan" else 300
@@ -101,7 +103,7 @@ class SiteSupervisor:
         incident["attempts"] += 1
         incident["last_action"] = now.timestamp()
         incident["last_action_type"] = action
-        incident["state"] = "awaiting_physical_verification"
+        incident["state"] = "reported" if action == "alert" else "awaiting_physical_verification"
         self.dirty = True
 
     def latch_emergency(self, code: str, now: datetime, *, master_entity: str | None = None) -> None:

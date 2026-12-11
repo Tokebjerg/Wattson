@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .deye_compiler import TOU_CAPACITY_STEP_PCT, _snap_tou_capacity, _non_grid_hold_ceiling, tou_setpoint
-from .physics import BATTERY_NOMINAL_VOLTAGE, DEFAULT_PHYSICS, battery_rate_kwh
+from .physics import BATTERY_NOMINAL_VOLTAGE, DEFAULT_PHYSICS, battery_rate_kwh, demand_split
 from .reserve import resolve_reserve
 
 from dataclasses import dataclass, replace
@@ -35,7 +35,7 @@ from .const import (
     INTEGRATION_VERSION,
     LEGACY_BATTERY_MODE_MAP,
 )
-from .horizon import current_price_slot, remaining_price_slots, utc_instant
+from .horizon import current_price_slot, overlap_hours, price_horizon, remaining_price_slots, solar_for_price_slot, utc_instant
 from .ev_schedule import energy_schedule
 from .models import (
     BatteryPlan,
@@ -342,9 +342,19 @@ class _HorizonView:
         self.slots = slots
         self.current = current_price_slot(slots, now) or (slots[0] if slots else None)
         by_price = sorted(slots, key=lambda s: s.total_import_price)
-        self.cheap_starts = {s.start for s in by_price[:cheap_hours]}
-        self.expensive_starts = {s.start for s in by_price[-expensive_hours:]} if slots else set()
-        self.mean_price = (sum(s.total_import_price for s in slots) / len(slots)) if slots else 0.0
+        def rank_budget(ranked, hours):
+            minutes = hours * 60
+            picked = set()
+            for slot in ranked:
+                if minutes <= 0:
+                    break
+                picked.add(slot.start)
+                minutes -= slot.duration_minutes
+            return picked
+        self.cheap_starts = rank_budget(by_price, cheap_hours)
+        self.expensive_starts = rank_budget(reversed(by_price), expensive_hours)
+        self.mean_price = (sum(s.total_import_price * s.duration_minutes for s in slots)
+                           / sum(s.duration_minutes for s in slots)) if slots else 0.0
 
     def max_price_after(self, start: datetime) -> float | None:
         future = [s.total_import_price for s in self.slots if s.start > start]
@@ -1658,6 +1668,8 @@ def build_day_plan(
     discharge_current_a: float = 70.0,
     battery_care_soc: float = 100.0,
     grid_charge_rate_kwh: float | None = None,
+    physical_charge_rate_kw: float | None = None,
+    physical_discharge_rate_kw: float | None = None,
     forecast_confidence: float = 1.0,
     ev_load_by_start: dict[datetime, float] | None = None,
     ev_battery_protected: bool = False,
@@ -1687,6 +1699,10 @@ def build_day_plan(
         return None
     charge_rate = battery_rate_kwh(charge_current_a)
     discharge_rate = battery_rate_kwh(discharge_current_a)
+    if physical_charge_rate_kw is not None:
+        charge_rate = min(charge_rate, physical_charge_rate_kw)
+    if physical_discharge_rate_kw is not None:
+        discharge_rate = min(discharge_rate, physical_discharge_rate_kw)
     if schedule_override is None:
         tasks, _, _ = build_schedule_optimal(
             state, profile, load_hourly_w,
@@ -1721,7 +1737,8 @@ def build_day_plan(
     planning_base_floor = min_soc + max(profile.reserve_soc_offset, learned_reserve_pct)
     learned_reserve_by_start_pct = learned_reserve_by_start_pct or {}
     slots_by_start = {s.start: s for s in view.slots}
-    solar_slots_by_start = {s.start: s for s in state.solar_slots}
+    hourly_solar = {utc_instant(s.start): s for s in state.solar_slots}
+    solar_slots_by_start = {p.start: solar_for_price_slot(hourly_solar, p) for p in view.slots}
     scarcity_bridge_by_start = scarcity_bridge_reserve_by_start(
         tasks,
         price_slots=state.price_slots,
@@ -1763,12 +1780,15 @@ def build_day_plan(
     ) -> float:
         """P50/P90 load eligible to be served by the house battery."""
         ev_kwh = max(0.0, candidate.ev_load_estimate_kwh or 0.0)
+        if ev_battery_protected and ev_kwh > 0:
+            return 0.0
+        duration = candidate.duration_minutes / 60
         if conservative and reserve_load_by_start_w:
             house_kwh = load_forecast_w(
                 reserve_load_by_start_w, candidate.start
-            ) / 1000.0
+            ) / 1000.0 * duration
         elif load_hourly_w:
-            house_kwh = load_forecast_w(load_hourly_w, candidate.start) / 1000.0
+            house_kwh = load_forecast_w(load_hourly_w, candidate.start) / 1000.0 * duration
         else:
             house_kwh = max(
                 0.0,
@@ -3212,14 +3232,18 @@ def build_day_plan(
     return reproject_day_plan(result, state, capacity_kwh=capacity_kwh, min_soc=min_soc,
         max_soc=max_soc, charge_current_a=charge_current_a, discharge_current_a=discharge_current_a,
         grid_charge_rate_kwh=grid_charge_rate_kwh, battery_care_soc=battery_care_soc,
-        ev_battery_protected=ev_battery_protected, load_hourly_w=load_hourly_w)
+        ev_battery_protected=ev_battery_protected, load_hourly_w=load_hourly_w,
+        physical_charge_rate_kw=physical_charge_rate_kw,
+        physical_discharge_rate_kw=physical_discharge_rate_kw)
 
 
 def reproject_day_plan(plan: DayPlan, state: SiteState, *, capacity_kwh: float,
                        min_soc: float, max_soc: float, charge_current_a: float = 70,
                        discharge_current_a: float = 70, grid_charge_rate_kwh: float | None = None,
                        battery_care_soc: float = 100, ev_battery_protected: bool = False,
-                       load_hourly_w: dict | None = None, **_unused) -> DayPlan:
+                       load_hourly_w: dict | None = None,
+                       physical_charge_rate_kw: float | None = None,
+                       physical_discharge_rate_kw: float | None = None, **_unused) -> DayPlan:
     """Project final register policy, not an unconstrained optimizer proposal."""
     capacity = max(0.1, capacity_kwh)
     stored = min(capacity * max_soc / 100, max(0.0, state.battery_soc_pct * capacity / 100))
@@ -3246,8 +3270,10 @@ def reproject_day_plan(plan: DayPlan, state: SiteState, *, capacity_kwh: float,
             ev_kwh=max(0, task.ev_load_estimate_kwh or 0) * fraction,
             protect_ev=ev_battery_protected, floor_kwh=reserve.floor_pct * capacity / 100,
             ceiling_kwh=max_soc * capacity / 100,
-            charge_rate_kw=battery_rate_kwh(charge_a),
-            discharge_rate_kw=battery_rate_kwh(discharge_current_a),
+            charge_rate_kw=min(battery_rate_kwh(charge_a),
+                physical_charge_rate_kw if physical_charge_rate_kw is not None else math.inf),
+            discharge_rate_kw=min(battery_rate_kwh(discharge_current_a),
+                physical_discharge_rate_kw if physical_discharge_rate_kw is not None else math.inf),
             grid_charge_rate_kw=(grid_charge_rate_kwh if grid_charge_rate_kwh is not None
                                  else SCHEDULE_GRID_CHARGE_RATE_KWH),
             duration_hours=remaining, grid_charge=slot.grid_charge,
@@ -3873,7 +3899,7 @@ def _build_schedule(
     view = _horizon_view(state, profile)
     if view is None:
         return [], None, None
-    solar_by_start = {slot.start: slot for slot in state.solar_slots}
+    solar_by_start = {utc_instant(slot.start): slot for slot in state.solar_slots}
     load_hourly_w = load_hourly_w or {}
     ev_load_by_start = ev_load_by_start or {}
 
@@ -3892,16 +3918,17 @@ def _build_schedule(
     # kWh/h), so project GRID_CHARGE intake at the grid rate — PV charge keeps rate_kwh.
     grid_rate_kwh = grid_charge_rate_kwh if grid_charge_rate_kwh is not None else SCHEDULE_GRID_CHARGE_RATE_KWH
 
-    slots = view.slots[:SCHEDULE_MAX_HOURS]
+    slots = price_horizon(view.slots, SCHEDULE_MAX_HOURS)
     # Per-hour solar / load / surplus, precomputed so grid-charge can look ahead.
     info = []
     for slot in slots:
-        pv = solar_by_start.get(slot.start)
+        duration = slot.duration_minutes / 60
+        pv = solar_for_price_slot(solar_by_start, slot)
         solar_kwh = pv.pv_estimate_kwh if pv else 0.0
-        house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0
+        house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0 * duration
         ev_kwh = max(0.0, ev_load_by_start.get(slot.start, 0.0))
         load_kwh = house_kwh + ev_kwh
-        battery_load_kwh = house_kwh if ev_battery_protected else load_kwh
+        _, deficit, protected = demand_split(solar_kwh, load_kwh, ev_kwh, ev_battery_protected)
         info.append((
             slot,
             solar_kwh,
@@ -3909,7 +3936,7 @@ def _build_schedule(
             solar_kwh - load_kwh,
             pv is not None,
             ev_kwh,
-            max(0.0, battery_load_kwh - solar_kwh),
+            deficit - protected,
         ))
 
     # Slow grid charging needs a deadline calculation, not only a fixed "N
@@ -3925,20 +3952,27 @@ def _build_schedule(
             target = min(max_kwh, floor_kwh + peak_deficit)
             free_refill = sum(max(0.0, row[3]) for row in info[:first_peak_i])
             required = max(0.0, target - min(max_kwh, soc_kwh + free_refill))
-            required_hours = math.ceil(required / grid_rate_kwh - 1e-9)
             candidates = sorted(
                 (
                     row[0] for row in info[:first_peak_i]
-                    if not bool(getattr(row[0], "estimated", False)) and row[6] > 0.05
+                    if not row[0].estimated and row[3] < -0.05
                 ),
                 key=lambda slot: slot.total_import_price,
             )
-            feasibility_charge_starts = {slot.start for slot in candidates[:required_hours]}
+            for slot in candidates:
+                if required <= 1e-9:
+                    break
+                feasibility_charge_starts.add(slot.start)
+                required -= DEFAULT_PHYSICS.stored(grid_rate_kwh * overlap_hours(
+                    slot.start, slot.duration_minutes, state.timestamp))
 
     tasks: list[PlanTask] = []
     next_cheap: str | None = None
     next_expensive: str | None = None
     for i, (slot, solar_kwh, load_kwh, surplus_kwh, has_pv, ev_kwh, deficit_kwh) in enumerate(info):
+        remaining = overlap_hours(slot.start, slot.duration_minutes, state.timestamp)
+        fraction = remaining * 60 / slot.duration_minutes
+        starting_soc = soc_kwh
         is_cheap = slot.start in view.cheap_starts or slot.start in feasibility_charge_starts
         is_expensive = slot.start in view.expensive_starts
         max_after = view.max_price_after(slot.start)
@@ -3988,7 +4022,7 @@ def _build_schedule(
             drain = min(deficit_kwh, soc_kwh - floor_kwh, dis_rate_kwh)
             soc_kwh -= drain
             action = "DISCHARGE"
-        elif allow_grid_charge and is_cheap and worthwhile and soc_kwh < max_kwh - 0.05:
+        elif allow_grid_charge and not slot.estimated and is_cheap and worthwhile and soc_kwh < max_kwh - 0.05:
             # Top up from cheap grid only when the battery can't cover the deficit
             # itself — and only if the forecast solar before the next expensive
             # window won't already fill it (don't pay for free sun).
@@ -4007,9 +4041,18 @@ def _build_schedule(
         else:
             action = "IDLE"
 
+        if fraction < 1 or slot.duration_minutes != 60:
+            soc_kwh = DEFAULT_PHYSICS.flow(stored_kwh=starting_soc, pv_kwh=solar_kwh * fraction,
+                load_kwh=load_kwh * fraction, ev_kwh=ev_kwh * fraction, protect_ev=ev_battery_protected,
+                floor_kwh=floor_kwh if action == "DISCHARGE" else max(floor_kwh, starting_soc),
+                ceiling_kwh=max_kwh, charge_rate_kw=rate_kwh, discharge_rate_kw=dis_rate_kwh,
+                grid_charge_rate_kw=grid_rate_kwh, duration_hours=remaining,
+                grid_charge=action == "GRID_CHARGE", charge_target_kwh=max_kwh,
+                sell=not worthless_export).stored_kwh
         tasks.append(
             PlanTask(
                 start=slot.start,
+                duration_minutes=slot.duration_minutes,
                 action=action,
                 total_import_price=round(slot.total_import_price, 4),
                 pv_estimate_kwh=round(solar_kwh, 3) if has_pv else None,
@@ -4089,18 +4132,18 @@ def dp_schedule(
     # assuming one night hour fills the pack and under-scheduling cheap hours. PV
     # charge (pv_charge below) still uses the full ``rate``.
     grid_rate = grid_charge_rate_kwh if grid_charge_rate_kwh is not None else SCHEDULE_GRID_CHARGE_RATE_KWH
-    slots = view.slots[:max(1, int(horizon_hours))]
+    slots = price_horizon(view.slots, max(1, int(horizon_hours)))
+    solar_by_start = {utc_instant(k): v for k, v in solar_by_start.items()}
+    elapsed = [overlap_hours(slot.start, slot.duration_minutes, state.timestamp) for slot in slots]
     hours = []
     for slot in slots:
-        pv = solar_by_start.get(slot.start)
+        pv = solar_for_price_slot(solar_by_start, slot)
         solar_kwh = pv.pv_estimate_kwh if pv else 0.0
-        house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0
+        house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0 * slot.duration_minutes / 60
         ev_kwh = max(0.0, ev_load_by_start.get(slot.start, 0.0))
         load_kwh = house_kwh + ev_kwh
-        solar_after_house = max(0.0, solar_kwh - house_kwh)
-        protected_grid_kwh = max(0.0, ev_kwh - solar_after_house) if ev_battery_protected else 0.0
-        battery_load_kwh = house_kwh if ev_battery_protected else load_kwh
-        battery_deficit_kwh = max(0.0, battery_load_kwh - solar_kwh)
+        _, deficit, protected_grid_kwh = demand_split(solar_kwh, load_kwh, ev_kwh, ev_battery_protected)
+        battery_deficit_kwh = deficit - protected_grid_kwh
         hours.append((
             slot, solar_kwh, load_kwh, pv is not None, ev_kwh,
             battery_deficit_kwh, protected_grid_kwh,
@@ -4118,11 +4161,12 @@ def dp_schedule(
         tuple(
             (s.start.isoformat(), round(s.total_import_price, 4),
              round(s.export_value, 4) if s.export_value is not None else None,
-             s.estimated, round(sk, 2), round(lk, 2), round(ev, 2), round(pgrid, 2))
+             s.estimated, s.duration_minutes, round(sk, 2), round(lk, 2), round(ev, 2), round(pgrid, 2))
             for (s, sk, lk, _hp, ev, _def, pgrid) in hours
         ),
         ev_battery_protected, allow_grid_charge,
         int(horizon_hours),
+        tuple(round(h * 3600) for h in elapsed),
     )
     cached = _DP_CACHE.get(fp)
     if cached is not None:
@@ -4145,7 +4189,7 @@ def dp_schedule(
         if slot_t.start in view.expensive_starts:
             running = 0.0
         sun_before_peak[t] = running
-        running += max(0.0, sk - lk)
+        running += max(0.0, sk - lk) * elapsed[t] * 60 / slot_t.duration_minutes
 
     INF = float("inf")
     # value[s_idx] = min cost from hour t..end starting at SOC level s
@@ -4153,6 +4197,11 @@ def dp_schedule(
     choice: list[list[int]] = []
     for t in range(len(hours) - 1, -1, -1):
         slot, solar_kwh, load_kwh, _hp, _ev, deficit, protected_grid = hours[t]
+        fraction = elapsed[t] * 60 / slot.duration_minutes
+        solar_kwh, load_kwh, deficit, protected_grid = (
+            v * fraction for v in (solar_kwh, load_kwh, deficit, protected_grid))
+        charge_limit, grid_limit, discharge_limit = (
+            kw * elapsed[t] for kw in (rate, min(rate, grid_rate), dis_rate))
         imp_p = slot.total_import_price
         exp_p = max(0.0, slot.export_value or 0.0)
         sellable = (slot.export_value is None) or (slot.export_value > 0)
@@ -4165,23 +4214,23 @@ def dp_schedule(
             # FORCED PV charge: Load first absorbs the surplus before anything
             # exports, capped by rate and headroom — not a decision on this
             # firmware.
-            pv_input = DEFAULT_PHYSICS.charge_input(surplus, rate, max_kwh - s)
+            pv_input = DEFAULT_PHYSICS.charge_input(surplus, charge_limit, max_kwh - s)
             pv_charge = DEFAULT_PHYSICS.stored(pv_input)
             leftover = surplus - pv_input
             export = leftover if (sellable and exp_p >= 0.0) else 0.0
             base_revenue = export * exp_p
             best = INF
             best_j = si
-            if deficit > _DP_EPS:
+            if deficit + protected_grid > _DP_EPS:
                 # Deficit hour: choose discharge in [0 .. min(deficit, rate, s-floor)]
                 # or grid-charge upward. (No surplus -> no PV charge.)
-                max_dis = DEFAULT_PHYSICS.delivered(deficit, dis_rate, s - floor_kwh)
+                max_dis = DEFAULT_PHYSICS.delivered(deficit, discharge_limit, s - floor_kwh)
                 for j, s2 in enumerate(levels):
                     d = s2 - s
                     if d > 0:  # grid charge
-                        if not allow_grid_charge:
+                        if not allow_grid_charge or slot.estimated:
                             continue
-                        if d > DEFAULT_PHYSICS.stored(grid_rate) + 1e-9:
+                        if d > DEFAULT_PHYSICS.stored(grid_limit) + 1e-9:
                             continue
                         if s2 > care_kwh + 1e-9 and imp_p >= 0:
                             continue  # battery care: plain grid charge stops at care SOC
@@ -4217,11 +4266,11 @@ def dp_schedule(
                     d2 = s2 - s_after
                     if abs(d2) <= step / 2 + 1e-9:
                         cost = protected_grid_cost - base_revenue  # nearest-bucket rounding, no battery action
-                    elif d2 > 0 and imp_p < 0 and allow_grid_charge:
+                    elif d2 > 0 and imp_p < 0 and allow_grid_charge and not slot.estimated:
                         # Paid (negative-price) grid top-up ON TOP of forced PV charge:
                         # the grid part is throttled to grid_rate, and total intake
                         # (PV + grid) still can't exceed the pack's full rate.
-                        if d2 > DEFAULT_PHYSICS.stored(grid_rate) + 1e-9 or pv_charge + d2 > DEFAULT_PHYSICS.stored(rate) + 1e-9:
+                        if d2 > DEFAULT_PHYSICS.stored(grid_limit) + 1e-9 or pv_charge + d2 > DEFAULT_PHYSICS.stored(charge_limit) + 1e-9:
                             continue
                         bought = d2 / DEFAULT_PHYSICS.charge_efficiency
                         cost = protected_grid_cost + bought * imp_p + d2 * margin - base_revenue
@@ -4242,14 +4291,15 @@ def dp_schedule(
     next_expensive: str | None = None
     si = min(range(n_levels), key=lambda i: abs(levels[i] - soc0))
     for t, (slot, solar_kwh, load_kwh, has_pv, ev_kwh, deficit, _protected_grid) in enumerate(hours):
+        fraction = elapsed[t] * 60 / slot.duration_minutes
         s = levels[si]
         sj = choice[t][si]
         s2 = levels[sj]
-        surplus = max(0.0, solar_kwh - load_kwh)
+        surplus = max(0.0, solar_kwh - load_kwh) * fraction
         sellable = (slot.export_value is None) or (slot.export_value > 0)
-        pv_input = DEFAULT_PHYSICS.charge_input(surplus, rate, max_kwh - s)
+        pv_input = DEFAULT_PHYSICS.charge_input(surplus, rate * elapsed[t], max_kwh - s)
         pv_charge = DEFAULT_PHYSICS.stored(pv_input)
-        if deficit > 0:
+        if (deficit + _protected_grid) * fraction > _DP_EPS:
             d = s2 - s
             grid_part = max(0.0, d)
             dis = max(0.0, -d)
@@ -4284,6 +4334,7 @@ def dp_schedule(
         tasks.append(
             PlanTask(
                 start=slot.start,
+                duration_minutes=slot.duration_minutes,
                 action=action,
                 total_import_price=round(slot.total_import_price, 4),
                 pv_estimate_kwh=round(solar_kwh, 3) if has_pv else None,
@@ -4322,7 +4373,6 @@ def _schedule_expected_cost(
     and prices it with the SAME rules the DP optimizes under (forced PV
     absorption, no battery export, sellable-leftover revenue, terminal
     replacement value) — so two schedules become directly comparable."""
-    solar_by_start = {slot.start: slot for slot in state.solar_slots}
     price_by_start = {slot.start: slot for slot in state.price_slots}
     soc = max(0.0, min(100.0, state.battery_soc_pct)) / 100.0 * capacity_kwh
     cost = 0.0
@@ -4330,23 +4380,20 @@ def _schedule_expected_cost(
         slot = price_by_start.get(task.start)
         if slot is None or task.projected_soc_pct is None:
             continue
-        pv = solar_by_start.get(task.start)
-        solar_kwh = pv.pv_estimate_kwh if pv else 0.0
-        load_kwh = task.load_estimate_kwh or 0.0
-        ev_kwh = task.ev_load_estimate_kwh or 0.0
-        house_kwh = max(0.0, load_kwh - ev_kwh)
-        solar_after_house = max(0.0, solar_kwh - house_kwh)
-        protected_grid = max(0.0, ev_kwh - solar_after_house) if ev_battery_protected else 0.0
-        battery_load = house_kwh if ev_battery_protected else load_kwh
+        remaining = overlap_hours(task.start, task.duration_minutes, state.timestamp)
+        fraction = remaining * 60 / task.duration_minutes
+        solar_kwh = (task.pv_estimate_kwh or 0.0) * fraction
+        load_kwh = (task.load_estimate_kwh or 0.0) * fraction
+        ev_kwh = (task.ev_load_estimate_kwh or 0.0) * fraction
+        surplus, deficit, protected_grid = demand_split(solar_kwh, load_kwh, ev_kwh, ev_battery_protected)
         end = max(0.0, min(100.0, task.projected_soc_pct)) / 100.0 * capacity_kwh
         d = end - soc
-        deficit = max(0.0, battery_load - solar_kwh)
-        surplus = max(0.0, solar_kwh - load_kwh)
+        deficit -= protected_grid
         sellable = (slot.export_value is None) or (slot.export_value > 0)
         exp_p = max(0.0, slot.export_value or 0.0)
         cost += protected_grid * slot.total_import_price
         if surplus > 0:
-            pv_input = DEFAULT_PHYSICS.charge_input(surplus, rate, max_kwh - soc)
+            pv_input = DEFAULT_PHYSICS.charge_input(surplus, rate * remaining, max_kwh - soc)
             pv_charge = DEFAULT_PHYSICS.stored(pv_input)
             grid_part = max(0.0, d - pv_charge)
             leftover = max(0.0, surplus - max(0.0, min(d, pv_charge) if d > 0 else pv_charge)
@@ -4910,7 +4957,7 @@ def projected_ev_load_by_start(
     """
     if ev_runtime_state(state) in {"disconnected", "complete"} or not state.price_slots:
         return {}
-    slots = remaining_price_slots(state.price_slots, state.timestamp)[:SCHEDULE_MAX_HOURS]
+    slots = price_horizon(remaining_price_slots(state.price_slots, state.timestamp), SCHEDULE_MAX_HOURS)
     if not slots:
         return {}
     phase_mode = (state.easee_phase_mode or "").lower()
@@ -4939,20 +4986,21 @@ def projected_ev_load_by_start(
             and ev_runtime_state(state) != "charging"
         ):
             return {}
-        solar_by_start = {slot.start: slot for slot in state.solar_slots}
+        solar_by_start = {utc_instant(slot.start): slot for slot in state.solar_slots}
         load_hourly_w = load_hourly_w or {}
         projected: dict[datetime, float] = {}
         for slot in slots:
-            solar = solar_by_start.get(slot.start)
+            solar = solar_for_price_slot(solar_by_start, slot)
             solar_kwh = (
                 solar.pv_estimate10_kwh
                 if solar and solar.pv_estimate10_kwh is not None
                 else (solar.pv_estimate_kwh * 0.6 if solar else 0.0)
             )
-            house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0
+            duration = slot.duration_minutes / 60
+            house_kwh = load_forecast_w(load_hourly_w, slot.start) / 1000.0 * duration
             surplus_kwh = max(0.0, solar_kwh - house_kwh)
-            if surplus_kwh * 1000.0 >= ev_solar_min_surplus_w:
-                projected[slot.start] = round(min(max_ev_kwh, surplus_kwh), 3)
+            if surplus_kwh * 1000.0 >= ev_solar_min_surplus_w * duration:
+                projected[slot.start] = round(min(max_ev_kwh * duration, surplus_kwh), 3)
         return projected
 
     if ev_mode == EV_MODE_SCHEDULED_CHEAPEST:
@@ -4967,15 +5015,21 @@ def projected_ev_load_by_start(
             ev_minimum_recovery_complete=ev_minimum_recovery_complete,
             ev_max_amps=ev_max_amps,
         )
-        return {
-            datetime.fromisoformat(item["hour"]): item["planned_kwh"]
-            for item in (overview or {}).get("hours", []) if item.get("charge")
-        }
+        projection = {}
+        for item in overview.get("hours", []):
+            if not item["charge"] or item["estimated"]:
+                continue
+            start = datetime.fromisoformat(item["hour"])
+            duration = item["duration_minutes"]
+            remaining = overlap_hours(start, duration, state.timestamp)
+            if remaining:
+                projection[start] = item["planned_kwh"] * (duration / 60) / remaining
+        return projection
 
     if ev_mode == EV_MODE_SCHEDULED:
         windows = _parse_windows(ev_windows)
         return {
-            slot.start: round(max_ev_kwh, 3)
+            slot.start: round(max_ev_kwh * slot.duration_minutes / 60, 3)
             for slot in slots
             if _in_windows(slot.start, windows)
         }
@@ -4988,8 +5042,8 @@ def projected_ev_load_by_start(
                 wanted = 0 if state.ev_soc_pct >= ev_target_soc else max(1, math.ceil(
                     (ev_target_soc - state.ev_soc_pct) / max(1.0, ev_charge_speed_pct_h)
                 ))
-            candidates = candidates[:wanted]
-        return {slot.start: round(max_ev_kwh, 3) for slot in candidates}
+            candidates = price_horizon(candidates, wanted)
+        return {slot.start: round(max_ev_kwh * slot.duration_minutes / 60, 3) for slot in candidates}
     return {}
 
 

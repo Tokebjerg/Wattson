@@ -222,7 +222,6 @@ from .planning_engine import PlanningEngine, PlanningRequest
 from .decision_ledger import DecisionLedger, build_decision_record
 from .optimizer import (
     build_scenario_plan,
-    low_risk_canary,
     score_realized_interval,
     score_schedule,
 )
@@ -2205,18 +2204,19 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                     {"notification_id": nid}, blocking=True)
                 return
             deadline = datetime.fromisoformat(failed["deadline"])
+            cause = {
+                "configured_soc_limit": "batteriets indstillede SOC-maksimum",
+                "grid_charge_blocked": "netladning er blokeret",
+                "insufficient_pre_peak_energy": "ikke nok ladekapacitet før prisperioden",
+            }.get(failed.get("shortfall_reason"), "utilstrækkelig energi inden fristen")
             message = (f"Husbatteriet forventes kun at nå {failed['expected_soc_pct']:.1f}% "
                 f"før de dyre timer {deadline:%d/%m kl. %H:%M}, mod målet på "
                 f"{failed['target_soc_pct']:.0f}%. Der mangler {failed['shortfall_kwh']:.2f} kWh. "
-                "Wattson planlægger mest mulig opladning inden fristen uden at overskride "
-                "ladegrænserne. Planen genberegnes løbende; solprognosen er ikke en garanti.")
+                f"Årsag: {cause}. "
+                "Wattson køber ikke dyr strøm for at indhente et udløbet mål.")
             await self.hass.services.async_call("persistent_notification", "create",
                 {"notification_id": nid, "title": "Wattson: batterimål kan ikke nås", "message": message},
                 blocking=True)
-            service = str(entry_value(self.config_entry, "ev_notify_service", ""))
-            if service.startswith("notify.") and self.hass.services.has_service("notify", service[7:]):
-                await self.hass.services.async_call("notify", service[7:],
-                    {"title": "Wattson: husbatteri", "message": message, "data": {"tag": nid}}, blocking=True)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Wattson battery-goal notification failed: %s", err)
 
@@ -3670,6 +3670,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             ev_soc_source=("metered" if estimate is not None else
                            "energy_budget" if other_vehicle else "awaiting_vehicle_data"),
             ev_ac_kwh_per_pct=session.energy.ac_kwh_per_pct,
+            ev_energy_rate_learned=session.energy.learned,
             ev_full_power_kw=full_power_kw,
             ev_session_delivered_kwh=session.energy.delivered_kwh,
             ev_unknown_budget_kwh=self.ev_energy_request_kwh,
@@ -4471,47 +4472,31 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
         # forecast, EV connect/disconnect, material SOC drift, horizon, or config.
         _now_local = self.site_state.timestamp
         _grid_charge_rate = self.effective_grid_charge_rate_kwh
-        _load_fp = tuple(
-            (
-                instant.isoformat(),
-                round(float((_load_hourly or {}).get(instant.isoformat(), 0.0)) / 100.0),
-                round(float((_reserve_load or {}).get(instant.isoformat(), 0.0)) / 100.0),
-            )
-            for instant in _forecast_instants
-        )
-        _learned_reserve_fp = tuple(
-            (
-                instant.isoformat(),
-                round(float(_learned_reserve_by_start.get(instant, 0.0)), 1),
-            )
-            for instant in _forecast_instants
-        )
         _cold_grid_charge_blocked = bool(
             self.site_state.battery_temperature_c is not None
             and self.site_state.battery_temperature_c < BATTERY_MIN_CHARGE_TEMP_C
         )
-        _plan_fp = (
+        _policy_fp = (
             self.battery_mode, _min_soc, _max_soc, _capacity,
             _allow_grid_charge, _cold_grid_charge_blocked,
-            round(learned_reserve_pct / 5.0), _learned_reserve_fp,
-            round(self.reserve_hold_margin, 2), _grid_charge_rate,
-            _load_fp,
-            round(self._live_load_uplift_w),
-            round(self._forecast_confidence, 2),
+            round(self.reserve_hold_margin, 2),
             round(solar_charge_priority, 1), round(self.battery_charge_current, 1),
             round(self.battery_discharge_current, 1), round(self.battery_care_soc, 1),
             self.ev_mode, ev_max_amps, ev_windows, ev_required_hours,
             self.ev_ready_hour, round(self.ev_target_soc, 1),
             round(ev_charge_speed_pct_h, 1), self.ev_charge_until_complete,
             round(ev_solar_min_surplus_w), round(self.ev_solar_battery_threshold, 1),
-            (round(self.site_state.ev_soc_pct / 5.0) if self.site_state.ev_soc_pct is not None else None),
         )
+        _plan_fp = _policy_fp
+        _live_grid_price = current_price_slot(self.site_state.price_slots, _now_local)
+        _live_peak = expensive_peak(_now_local, self.site_state.price_slots,
+                                    margin=self.reserve_hold_margin)
         _solar_fp = tuple(
             (
                 slot.start.isoformat(),
-                round(slot.pv_estimate_kwh, 3),
-                round(slot.pv_estimate10_kwh, 3) if slot.pv_estimate10_kwh is not None else None,
-                round(slot.pv_estimate90_kwh, 3) if slot.pv_estimate90_kwh is not None else None,
+                round(slot.pv_estimate_kwh, 1),
+                round(slot.pv_estimate10_kwh, 1) if slot.pv_estimate10_kwh is not None else None,
+                round(slot.pv_estimate90_kwh, 1) if slot.pv_estimate90_kwh is not None else None,
             )
             for slot in self.site_state.solar_slots
             if slot.start >= _now_local.replace(minute=0, second=0, microsecond=0)
@@ -4522,6 +4507,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                 round(slot.total_import_price, 4),
                 round(slot.export_value, 4) if slot.export_value is not None else None,
                 bool(slot.estimated),
+                slot.duration_minutes,
             )
             for slot in self.site_state.price_slots
             if slot.start >= _now_local.replace(minute=0, second=0, microsecond=0)
@@ -4561,11 +4547,13 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             pending_reason=self._pending_replan_reason,
             plan_missing=self._day_plan is None,
             slot_missing=self._day_plan is not None and _slot is None,
-            config_changed=self._day_plan is not None and self._day_plan_fp != _plan_fp,
+            config_changed=self._day_plan is not None and self._day_plan_fp != _policy_fp,
             horizon_grew=_horizon_grew,
             forecast_changed=(
                 self._last_solar_forecast_fp is not None
-                and self._last_solar_forecast_fp != _solar_fp
+                and _price_horizon_changed(self._last_solar_forecast_fp, _solar_fp)
+                and (self._last_replan_at is None or
+                     (_now_local - self._last_replan_at).total_seconds() >= 60)
             ),
             previous_ev_connected=self._last_ev_connected,
             ev_connected=_ev_connected,
@@ -4590,6 +4578,10 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                 charge_current_a=self.battery_charge_current,
                 discharge_current_a=self.battery_discharge_current,
                 battery_care_soc=self.battery_care_soc, grid_charge_rate_kwh=_grid_charge_rate,
+                physical_charge_rate_kw=min(self.effective_pv_charge_rate_kwh,
+                                            battery_rate_kwh(self.battery_charge_current)),
+                physical_discharge_rate_kw=min(self.effective_discharge_rate_kwh,
+                                               battery_rate_kwh(self.battery_discharge_current)),
                 forecast_confidence=self._forecast_confidence,
                 ev_load_by_start=_ev_load_by_start, ev_battery_protected=_ev_battery_protected,
                 morning_load_uplift_w=0.0,
@@ -4599,8 +4591,8 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                 load_p50_by_start=_scenario_load, load_p90_by_start=_scenario_reserve_load,
                 ev_load_by_start=_ev_load_by_start, capacity_kwh=_capacity,
                 min_soc=_min_soc, max_soc=_max_soc,
-                charge_rate_kwh_h=self.effective_pv_charge_rate_kwh,
-                discharge_rate_kwh_h=self.effective_discharge_rate_kwh,
+                charge_rate_kwh_h=_battery_options["physical_charge_rate_kw"],
+                discharge_rate_kwh_h=_battery_options["physical_discharge_rate_kw"],
                 grid_charge_rate_kwh_h=_grid_charge_rate, battery_care_soc=self.battery_care_soc,
                 ev_battery_protected=_ev_battery_protected,
             )
@@ -4611,17 +4603,19 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                 evaluation_load_p90_by_start=_scenario_reserve_load,
                 allow_grid_charge=_allow_grid_charge and not _cold_grid_charge_blocked,
             )
-            _job_key = (_plan_fp, _solar_fp, _price_fp, _ev_connected,
+            _job_key = (_policy_fp, _price_fp, _ev_connected,
+                        self._pending_replan_reason,
                         round(self.site_state.battery_soc_pct / 5),
-                        self.site_state.timestamp.replace(minute=0, second=0, microsecond=0).timestamp())
+                        _live_grid_price.start.timestamp() if _live_grid_price else None)
             _bundle = self.background.poll("planning", _job_key)
             if _bundle is None:
-                _critical_plan_pending = _replan_reason != "rolling_15m"
+                _critical_plan_pending = _replan_reason in {"configuration_changed", "options_updated"}
                 _request = PlanningRequest(deepcopy(self.site_state), deepcopy(_battery_options),
                                            deepcopy(_scenario_options), deepcopy(_score_options),
                                            self._day_plan, _replan_reason == "rolling_15m",
                                            peak_charge_target_pct=100.0,
-                                           forecast_slots=tuple(self._snapshot_builder.forecast_price_slots))
+                                           forecast_slots=tuple(self._snapshot_builder.forecast_price_slots),
+                                           solar_fingerprint=_solar_fp)
                 self.background.submit("planning", _job_key,
                                        lambda: self._async_evaluate_plan(_request))
             if _bundle is not None:
@@ -4648,7 +4642,6 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                 elif self._avoidable_import_watchdog_active:
                     _live_fault = "avoidable_import_watchdog"
 
-                _selected_day_plan = _active_day_plan
                 self._optimizer_selected_engine = "incumbent"
                 self._optimizer_candidate_source = _candidate.source if _candidate else None
                 self._optimizer_active_score = _active_score
@@ -4667,6 +4660,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                             advantage_kr=float(_realized_outcome["advantage_kr"]),
                             valid=bool(_realized_outcome["candidate_valid"]),
                             live_fault=_live_fault,
+                            allow_promotion=False,
                         )
                     elif (
                         _live_fault is not None
@@ -4678,23 +4672,8 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                             advantage_kr=_advantage,
                             valid=_candidate_score.valid,
                             live_fault=_live_fault,
+                            allow_promotion=False,
                         )
-                    _phase = self._decision_ledger.lifecycle.phase
-                    _canary_safe = low_risk_canary(
-                        tuple(_active_day_plan.tasks),
-                        tuple(_candidate_day_plan.tasks),
-                    )
-                    if (
-                        _live_fault is None
-                        and _candidate_score.valid
-                        and (
-                            _phase == "active"
-                            or (_phase == "canary" and _canary_safe)
-                        )
-                    ):
-                        _selected_day_plan = _candidate_day_plan
-                        self._optimizer_selected_engine = "scenario_mpc"
-                        self._decision_ledger.lifecycle.mark_candidate_used()
                     self._decision_ledger.append(
                         build_decision_record(
                             now=_now_local,
@@ -4754,11 +4733,11 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
                     )
                     self._decision_ledger_store.async_delay_save(self._decision_ledger.as_dict, 5)
 
-                self._day_plan = _selected_day_plan
+                self._day_plan = _active_day_plan
                 self._day_plan_fp = _plan_fp
                 self._last_replan_at = _now_local
                 self._last_replan_reason = _replan_reason
-                self._last_solar_forecast_fp = _solar_fp
+                self._last_solar_forecast_fp = _bundle.request.solar_fingerprint or _solar_fp
                 self._last_price_horizon_fp = _price_fp
                 self._last_ev_connected = _ev_connected
                 self._pending_replan_reason = None
@@ -4772,10 +4751,21 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             self._last_replan_reason = "no_price_horizon"
             _slot = None
 
-        _live_grid_price = current_price_slot(self.site_state.price_slots, self.site_state.timestamp)
         _automatic_grid_allowed = bool(_allow_grid_charge and not _critical_plan_pending
-                                      and _live_grid_price and not _live_grid_price.estimated)
-        if _slot and _slot.grid_charge and not _automatic_grid_allowed:
+                                      and not _cold_grid_charge_blocked
+                                      and not _live_peak
+                                      and _live_grid_price and not _live_grid_price.estimated
+                                      and (_slot is None or not _slot.grid_charge or abs(
+                                          _slot.total_import_price - _live_grid_price.total_import_price) < .001))
+        if _slot and _live_peak and self.battery_mode != "protect":
+            _slot = replace(_slot, grid_charge=False, intent="SELF_CONSUME",
+                sell=bool(_live_grid_price and (_live_grid_price.export_value is None
+                                                or _live_grid_price.export_value > 0)),
+                tou_floor_pct=_min_soc, grid_charge_target_soc_pct=None,
+                peak_charge_goal=True, reserve_floor_cap_pct=_min_soc,
+                reserve_economically_valid=False, discharge_extension_allowed=False,
+                reason="Peak self consumption; battery released to house")
+        elif _slot and _slot.grid_charge and not _automatic_grid_allowed:
             _slot = replace(_slot, grid_charge=False, intent="SELF_CONSUME",
                 tou_floor_pct=_min_soc, grid_charge_target_soc_pct=None,
                 reason="Grid-charge commitment suspended until current inputs are replanned")
@@ -5367,8 +5357,7 @@ class WattsonCoordinator(SiteSupervisionMixin, TelemetryMixin, DataUpdateCoordin
             releases=(("avoidable_import", avoidable_import_floor),
                       ("discharge_budget", discharge_budget_floor),
                       ("self_consumption", base_discharge_floor if self_consumption_release else None)),
-            peak=expensive_peak(self.site_state.timestamp, self.site_state.price_slots,
-                                margin=self.reserve_hold_margin),
+            peak=_live_peak,
             protected=(bool(safe_reasons) or self.battery_override != BATTERY_OVERRIDE_AUTO
                        or bool(_slot and _slot.peak_charge_goal and _slot.intent == "RESERVE_HOLD")
                        or battery_plan.desired_grid_charge

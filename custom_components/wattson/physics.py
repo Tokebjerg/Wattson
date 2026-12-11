@@ -21,6 +21,14 @@ def battery_rate_kwh(current_a: float) -> float:
     return max(0.1, float(current_a)) * BATTERY_NOMINAL_VOLTAGE / 1000.0
 
 
+def demand_split(pv_kwh: float, load_kwh: float, ev_kwh: float,
+                 protect_ev: bool) -> tuple[float, float, float]:
+    """Return PV surplus, site deficit and the part that cannot discharge."""
+    surplus = max(0.0, pv_kwh - load_kwh)
+    deficit = max(0.0, load_kwh - pv_kwh)
+    return surplus, deficit, deficit if protect_ev and ev_kwh > 0 else 0.0
+
+
 @dataclass(frozen=True)
 class BatteryPhysics:
     charge_efficiency: float = math.sqrt(BATTERY_ROUND_TRIP_EFFICIENCY)
@@ -44,15 +52,8 @@ class BatteryPhysics:
              duration_hours: float, grid_charge: bool, charge_target_kwh: float,
              sell: bool) -> BatteryFlow:
         stored = max(0.0, min(ceiling_kwh, stored_kwh))
-        house = max(0.0, load_kwh-max(0.0, ev_kwh))
-        house_pv = min(house, max(0.0, pv_kwh))
-        left = max(0.0, pv_kwh-house_pv)
-        ev_pv = min(left, max(0.0, ev_kwh))
-        left -= ev_pv
-        protected_import = max(0.0, ev_kwh-ev_pv) if protect_ev else 0.0
-        deficit = max(0.0, house-house_pv)
-        if not protect_ev:
-            deficit += max(0.0, ev_kwh-ev_pv)
+        left, deficit, protected_import = demand_split(pv_kwh, load_kwh, ev_kwh, protect_ev)
+        deficit -= protected_import
         intake = self.charge_input(left, charge_rate_kw*duration_hours, ceiling_kwh-stored)
         stored += self.stored(intake)
         left -= intake
@@ -68,8 +69,7 @@ class BatteryPhysics:
         else:
             # On the shared AC bus, the Deye TOU hold protects the whole pack
             # while a grid-fed EV is charging, not an imaginary isolated EV branch.
-            available_rate = 0.0 if protect_ev and ev_kwh > 0 else discharge_rate_kw*duration_hours
-            delivered = self.delivered(deficit, available_rate,
+            delivered = self.delivered(deficit, discharge_rate_kw*duration_hours,
                                        stored-max(0.0, floor_kwh))
             drawn = self.drawn(delivered)
             stored -= drawn

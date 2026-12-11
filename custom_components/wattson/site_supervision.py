@@ -180,7 +180,9 @@ class SiteSupervisionMixin:
             failed = [goal for goal in self.battery_peak_charge_goals
                       if not goal["feasible"] and datetime.fromisoformat(goal["deadline"]).timestamp() > now.timestamp()]
             observations["battery_deadline_shortfall"] = Observation(
-                bool(failed) if battery_enabled else None, "site", "replan", str(failed), 0)
+                bool(failed) if battery_enabled else None,
+                str([(goal["deadline"], goal.get("shortfall_reason")) for goal in failed]),
+                "alert", str(failed), 0)
         requests = supervisor.evaluate(now, observations, enabled=enabled,
             stop_attempts=max(self._ev_actuation.stop_attempts, self._ev_actuation.command_failures))
         for code, action in requests:

@@ -3,6 +3,13 @@ and Easee EV charging control. It combines live telemetry, day-ahead prices,
 solar forecasts and learned house load while keeping the two actuators in
 independent fault domains.
 
+Version 0.34.0 targets a full battery before the first qualifying afternoon
+peak, or before the morning start if the expensive periods are contiguous.
+Storage is released to the configured minimum throughout that peak; an expired
+goal does not authorize an expensive top-up. The goal search ranks policies by
+median cost and checks the target against conservative solar. Candidate
+optimization and extended price forecasts remain observational.
+
 Version 0.33.0 corrects winter load/rate learning, aligns the full-pack deadline
 with afternoon peak release, adds hourly weather and conservative PV feasibility,
 and observes longer price forecasts without granting them control. Existing EV

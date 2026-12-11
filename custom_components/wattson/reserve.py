@@ -21,14 +21,34 @@ class ReserveDecision:
 def expensive_peak(now: datetime, slots, *, margin: float) -> bool:
     from .horizon import current_price_slot
     current = current_price_slot(list(slots), now)
-    real = [s.total_import_price for s in slots if not s.estimated
+    real = [s for s in slots if not s.estimated
             and math.isfinite(s.total_import_price)
             and s.start.astimezone(now.tzinfo).date() == now.date()]
     if current is None or current.estimated or not real or current.total_import_price <= 0:
         return False
-    mean = sum(real) / len(real)
+    mean = sum(s.total_import_price * s.duration_minutes for s in real) / sum(
+        s.duration_minutes for s in real)
     return (current.total_import_price >= mean + margin
             or (now.hour in {*range(6, 10), *range(17, 22)} and current.total_import_price >= mean))
+
+
+def published_peak_periods(slots, tz, *, margin: float) -> list[tuple]:
+    """Group adjacent expensive published intervals by physical time."""
+    from dataclasses import replace
+
+    local = sorted((replace(slot, start=slot.start.astimezone(tz)) for slot in slots
+                    if not slot.estimated), key=lambda slot: slot.start.timestamp())
+    periods: list[list] = []
+    for slot in local:
+        if not expensive_peak(slot.start, local, margin=margin):
+            continue
+        if periods:
+            previous = periods[-1][-1]
+            if previous.start.timestamp() + previous.duration_minutes * 60 == slot.start.timestamp():
+                periods[-1].append(slot)
+                continue
+        periods.append([slot])
+    return [tuple(period) for period in periods]
 
 
 def resolve_reserve(*, hard_floor: float, max_soc: float, committed_floor: float | None,

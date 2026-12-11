@@ -6,6 +6,7 @@ import math
 
 import voluptuous as vol
 
+
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -67,7 +68,6 @@ from .const import (
     CONF_EV_MAX_AMPS,
     CONF_EV_MODE_DEFAULT,
     CONF_EV_SOLAR_MIN_SURPLUS_W,
-    CONF_EV_WINDOWS,
     CONF_EXPENSIVE_PRICE_THRESHOLD,
     CONF_EXPORT_LIMIT_NUMBER,
     CONF_FORECAST_TODAY_ENTITY,
@@ -101,7 +101,6 @@ from .const import (
     DEFAULT_EV_MAX_AMPS,
     DEFAULT_EV_MODE,
     DEFAULT_EV_SOLAR_MIN_SURPLUS_W,
-    DEFAULT_EV_WINDOWS,
     DEFAULT_EXPENSIVE_PRICE_THRESHOLD,
     DEFAULT_NAME,
     DEFAULT_INVERT_BATTERY_POWER_SIGN,
@@ -248,7 +247,8 @@ def _step_safety_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Required(CONF_BATTERY_MODE_DEFAULT, default=defaults.get(CONF_BATTERY_MODE_DEFAULT, DEFAULT_BATTERY_MODE)): _select(BATTERY_MODES),
             vol.Required(CONF_EV_MAX_AMPS, default=defaults.get(CONF_EV_MAX_AMPS, DEFAULT_EV_MAX_AMPS)): _number(6, 32, 1),
             vol.Required(CONF_EV_SOLAR_MIN_SURPLUS_W, default=defaults.get(CONF_EV_SOLAR_MIN_SURPLUS_W, DEFAULT_EV_SOLAR_MIN_SURPLUS_W)): _number(500, 20000, 100),
-            vol.Required(CONF_EV_WINDOWS, default=defaults.get(CONF_EV_WINDOWS, DEFAULT_EV_WINDOWS)): _text(),
+            vol.Required("ev_window_start", default=defaults.get("ev_window_start", 0)): _number(0, 23, 1),
+            vol.Required("ev_window_end", default=defaults.get("ev_window_end", 6)): _number(0, 23, 1),
         }
     )
 
@@ -300,7 +300,8 @@ def _options_ev_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional("ev_energy_request_kwh", default=defaults.get("ev_energy_request_kwh", 44.16)): _number(0, 100, 0.5),
             vol.Optional("ev_notify_service", default=defaults.get("ev_notify_service", "")): _text(),
             vol.Required(CONF_EV_CHARGE_SPEED_PCT_H, default=defaults.get(CONF_EV_CHARGE_SPEED_PCT_H, DEFAULT_EV_CHARGE_SPEED_PCT_H)): _number(5, 60, 0.5),
-            vol.Required(CONF_EV_WINDOWS, default=defaults[CONF_EV_WINDOWS]): _text(),
+            vol.Required("ev_window_start", default=defaults["ev_window_start"]): _number(0, 23, 1),
+            vol.Required("ev_window_end", default=defaults["ev_window_end"]): _number(0, 23, 1),
         }
     )
 
@@ -550,7 +551,8 @@ class WattsonOptionsFlow(OptionsFlow):
             CONF_EV_MODE_DEFAULT: entry_value(self.config_entry, CONF_EV_MODE_DEFAULT, DEFAULT_EV_MODE),
             CONF_EV_MAX_AMPS: entry_value(self.config_entry, CONF_EV_MAX_AMPS, DEFAULT_EV_MAX_AMPS),
             CONF_EV_SOLAR_MIN_SURPLUS_W: entry_value(self.config_entry, CONF_EV_SOLAR_MIN_SURPLUS_W, DEFAULT_EV_SOLAR_MIN_SURPLUS_W),
-            CONF_EV_WINDOWS: entry_value(self.config_entry, CONF_EV_WINDOWS, DEFAULT_EV_WINDOWS),
+            "ev_window_start": entry_value(self.config_entry, "ev_window_start", 0),
+            "ev_window_end": entry_value(self.config_entry, "ev_window_end", 6),
             CONF_PV1_POWER_ENTITY: entry_value(self.config_entry, CONF_PV1_POWER_ENTITY, ""),
             CONF_PV2_POWER_ENTITY: entry_value(self.config_entry, CONF_PV2_POWER_ENTITY, ""),
             CONF_LOAD_POWER_ENTITY: entry_value(self.config_entry, CONF_LOAD_POWER_ENTITY, ""),

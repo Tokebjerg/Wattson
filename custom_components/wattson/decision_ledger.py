@@ -158,6 +158,7 @@ class OptimizerLifecycle:
         advantage_kr: float,
         valid: bool,
         live_fault: str | None,
+        allow_promotion: bool = True,
     ) -> None:
         self.ensure_version(now=now, version=version)
         self.comparisons.append(
@@ -189,6 +190,10 @@ class OptimizerLifecycle:
             return
 
         valid_rows = [row for row in self.comparisons if row.get("valid")]
+        if not allow_promotion:
+            if self.phase != "shadow":
+                self._set_phase("shadow", now, "promotion_requires_validated_replay")
+            return
         if self.phase == "shadow" and len(valid_rows) >= PROMOTION_MIN_EVALUATIONS:
             days = {str(row.get("at", ""))[:10] for row in valid_rows if row.get("at")}
             stats = _promotion_statistics(valid_rows)

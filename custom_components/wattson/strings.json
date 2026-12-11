@@ -132,7 +132,8 @@
           "battery_mode_default": "Standard batterimode",
           "ev_max_amps": "Maks EV ampere",
           "ev_solar_min_surplus_w": "Solar-only minimum overskud (W)",
-          "ev_windows": "Tilladte ladevinduer"
+          "ev_window_start": "Starttime for fast ladevindue",
+          "ev_window_end": "Sluttime for fast ladevindue"
         }
       }
     }
@@ -203,7 +204,8 @@
           "ev_mode_default": "Standard EV-mode",
           "ev_max_amps": "Maks EV ampere",
           "ev_solar_min_surplus_w": "Solar-only minimum overskud (W)",
-          "ev_windows": "Tilladte ladevinduer",
+          "ev_window_start": "Starttime for fast ladevindue",
+          "ev_window_end": "Sluttime for fast ladevindue",
           "ev_required_hours": "Antal billigste timer (planlagt billigste)"
         }
       },

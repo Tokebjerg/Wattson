@@ -16,6 +16,7 @@ rather than raising, so the reactive planner keeps working unchanged.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -134,24 +135,66 @@ def _raw_points(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     return points
 
 
+def _price_duration(row, start):
+    duration = row.get("duration_minutes")
+    end = _parse_dt(row.get("end"))
+    if end is not None:
+        duration = (end.timestamp() - start.timestamp()) / 60
+    if duration in (15, 30, 60):
+        return int(duration)
+    return min(60, 60 - start.minute)
+
+
+def _price_rows(rows):
+    """Infer a uniform sub-hour provider cadence within each delivery day."""
+    parsed = [(row, start) for row in rows if isinstance(row, dict)
+              and (start := _parse_dt(row.get("hour"))) is not None]
+    samples = {}
+    for _, start in parsed:
+        samples.setdefault(start.date(), set()).add(start.timestamp())
+    cadence = {}
+    for day, stamps in samples.items():
+        ordered = sorted(stamps)
+        gaps = [b - a for a, b in zip(ordered, ordered[1:])]
+        cadence[day] = next((seconds // 60 for seconds in (900, 1800)
+                             if gaps.count(seconds) > len(gaps) / 2), 60)
+    for row, start in parsed:
+        duration = _price_duration(row, start)
+        if row.get("duration_minutes") is None and row.get("end") is None:
+            duration = min(duration, cadence[start.date()])
+        yield row, start, int(duration)
+
+
+def _normalize_price_intervals(slots):
+    unique = {}
+    for slot in slots:
+        stamp = slot.start.timestamp()
+        if stamp not in unique or not slot.estimated:
+            unique[stamp] = slot
+    result = [unique[stamp] for stamp in sorted(unique)]
+    for i, (slot, following) in enumerate(zip(result, result[1:])):
+        minutes = (following.start.timestamp() - slot.start.timestamp()) / 60
+        if 0 < minutes < slot.duration_minutes:
+            result[i] = replace(slot, duration_minutes=int(minutes))
+    return result
+
+
 def build_forecast_price_slots(hass: Any, buy_entity: str | None) -> list[PriceSlot]:
     """Provider forecasts are shadow-only; published prices always win."""
     attrs = _attrs(hass, buy_entity)
     published = {_parse_dt(row.get("hour")) for row in _raw_points(attrs)}
     result = {}
     rows = attrs.get("forecast")
-    for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict):
-            continue
-        start = _parse_dt(row.get("hour"))
+    for row, start, duration in _price_rows(rows if isinstance(rows, list) else []):
         price = finite_number(row.get("price"))
         if start is None or start in published or price is None:
             continue
         tariff = _hourly_tariff(attrs.get("tariffs"), start.hour) + _flat_tariff_total(attrs.get("tariffs"))
         total = price if _raw_prices_include_tariffs(attrs) else price + tariff
         result[utc_instant(start)] = PriceSlot(start, total - tariff, tariff, total,
-                                              export_value=None, estimated=True)
-    return sorted(result.values(), key=lambda slot: slot.start.timestamp())[:168]
+                                              export_value=None, estimated=True,
+                                              duration_minutes=duration)
+    return _normalize_price_intervals(result.values())[:672]
 
 
 def _raw_prices_include_tariffs(attrs: dict[str, Any]) -> bool:
@@ -208,10 +251,7 @@ def build_price_slots(hass: Any, buy_entity: str | None, sell_entity: str | None
     export_index = _export_value_index(_attrs(hass, sell_entity))
 
     slots: list[PriceSlot] = []
-    for item in points:
-        start = _parse_dt(item.get("hour"))
-        if start is None:
-            continue
+    for item, start, duration in _price_rows(points):
         try:
             provider_price = float(item["price"])
         except (TypeError, ValueError, KeyError):
@@ -241,10 +281,10 @@ def build_price_slots(hass: Any, buy_entity: str | None, sell_entity: str | None
                 tariff=tariff,
                 total_import_price=total_import_price,
                 export_value=export_value,
+                duration_minutes=duration,
             )
         )
-    slots.sort(key=lambda slot: slot.start)
-    return _extend_with_estimated_tomorrow(slots)
+    return _extend_with_estimated_tomorrow(_normalize_price_intervals(slots))
 
 
 def _extend_with_estimated_tomorrow(slots: list[PriceSlot]) -> list[PriceSlot]:
@@ -285,9 +325,10 @@ def _extend_with_estimated_tomorrow(slots: list[PriceSlot]) -> list[PriceSlot]:
                 # cheap; speculative hold-for-export is not.
                 export_value=None,
                 estimated=True,
+                duration_minutes=slot.duration_minutes,
             )
         )
-    return slots + estimated
+    return _normalize_price_intervals(slots + estimated)
 
 
 def _solar_slots_from(hass: Any, entity_id: str | None) -> list[SolarSlot]:
@@ -352,5 +393,30 @@ def remaining_price_slots(slots: list[PriceSlot], now: datetime) -> list[PriceSl
     """Slots from the current hour onward (the part of the horizon we can still act on)."""
     current = current_price_slot(slots, now)
     if current is None:
-        return [slot for slot in slots if slot.start >= now]
-    return [slot for slot in slots if slot.start >= current.start]
+        return [slot for slot in slots if slot.start.timestamp() >= now.timestamp()]
+    return [slot for slot in slots if slot.start.timestamp() >= current.start.timestamp()]
+
+
+def price_horizon(slots, hours):
+    if not slots:
+        return []
+    end = slots[0].start.timestamp() + hours * 3600
+    return [slot for slot in slots if slot.start.timestamp() < end]
+
+
+def overlap_hours(start, duration_minutes, now):
+    return max(0.0, start.timestamp() + duration_minutes * 60 -
+               max(start.timestamp(), now.timestamp())) / 3600
+
+
+def solar_for_price_slot(solar_by_start, price):
+    """Split an hourly forecast across native price intervals."""
+    at = utc_instant(price.start)
+    solar = solar_by_start.get(at.replace(minute=0, second=0, microsecond=0))
+    if solar is None:
+        return None
+    fraction = price.duration_minutes / 60
+    return replace(solar, start=price.start,
+                   pv_estimate_kwh=solar.pv_estimate_kwh * fraction,
+                   pv_estimate10_kwh=None if solar.pv_estimate10_kwh is None else solar.pv_estimate10_kwh * fraction,
+                   pv_estimate90_kwh=None if solar.pv_estimate90_kwh is None else solar.pv_estimate90_kwh * fraction)

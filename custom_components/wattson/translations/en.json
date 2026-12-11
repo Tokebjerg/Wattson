@@ -132,7 +132,8 @@
           "battery_mode_default": "Default battery mode",
           "ev_max_amps": "Maximum EV amps",
           "ev_solar_min_surplus_w": "Solar-only minimum surplus (W)",
-          "ev_windows": "Allowed charging windows"
+          "ev_window_start": "Fixed charging window start hour",
+          "ev_window_end": "Fixed charging window end hour"
         }
       }
     }
@@ -203,7 +204,8 @@
           "ev_mode_default": "Default EV mode",
           "ev_max_amps": "Maximum EV amps",
           "ev_solar_min_surplus_w": "Solar-only minimum surplus (W)",
-          "ev_windows": "Allowed charging windows",
+          "ev_window_start": "Fixed charging window start hour",
+          "ev_window_end": "Fixed charging window end hour",
           "ev_required_hours": "Cheapest hours count (scheduled cheapest)"
         }
       },

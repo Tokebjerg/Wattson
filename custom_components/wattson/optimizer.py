@@ -15,6 +15,7 @@ from .const import BATTERY_ROUND_TRIP_EFFICIENCY, BATTERY_WEAR_COST
 from .models import PlanTask, SiteState, SolarSlot
 from .planner import battery_rate_kwh, dp_schedule, load_forecast_w, profile_for
 from .physics import DEFAULT_PHYSICS
+from .horizon import solar_for_price_slot, utc_instant
 
 
 MPC_HORIZON_HOURS = 48
@@ -118,10 +119,11 @@ def _validate_tasks(
     violations: list[str] = []
     previous = None
     for task in tasks:
-        if previous is not None and task.start <= previous:
-            violations.append("non_monotonic_horizon")
+        start = task.start.timestamp()
+        if previous is not None and start < previous:
+            violations.append("overlapping_horizon")
             break
-        previous = task.start
+        previous = start + task.duration_minutes * 60
         if task.action not in {
             "SOLAR_CHARGE",
             "GRID_CHARGE",
@@ -171,8 +173,8 @@ def score_schedule(
         max(0.5, min(1.0, charge_efficiency or DEFAULT_PHYSICS.charge_efficiency)),
         max(0.5, min(1.0, discharge_efficiency or DEFAULT_PHYSICS.discharge_efficiency)),
     )
-    price_by_start = {slot.start: slot for slot in state.price_slots}
-    solar_by_start = {slot.start: slot for slot in state.solar_slots}
+    price_by_start = {utc_instant(slot.start): slot for slot in state.price_slots}
+    solar_by_start = {utc_instant(slot.start): slot for slot in state.solar_slots}
     ev_load_by_start = ev_load_by_start or {}
     capacity = max(0.1, float(capacity_kwh))
     floor_kwh = max(0.0, min(100.0, min_soc)) / 100.0 * capacity
@@ -194,16 +196,17 @@ def score_schedule(
         imported = 0.0
         exported = 0.0
         minimum = soc
-        for task in tasks[:MPC_HORIZON_HOURS]:
-            price = price_by_start.get(task.start)
+        for task in tasks:
+            price = price_by_start.get(utc_instant(task.start))
             if price is None:
                 continue
-            solar_hour = _solar_for(solar_by_start.get(task.start), solar_band)
-            ev_hour = max(0.0, float(ev_load_by_start.get(task.start, 0.0)))
+            duration_h = task.duration_minutes / 60
+            solar_hour = _solar_for(solar_for_price_slot(solar_by_start, price), solar_band) / duration_h
+            ev_hour = max(0.0, float(ev_load_by_start.get(task.start, 0.0))) / duration_h
             fallback_house_w = max(
                 0.0,
                 ((task.load_estimate_kwh or 0.0) - (task.ev_load_estimate_kwh or 0.0))
-                * 1000.0,
+                * 1000.0 / duration_h,
             )
             task_floor_kwh = max(
                 floor_kwh,
@@ -364,7 +367,7 @@ def build_scenario_plan(
     if not valid:
         return None
     source = min(valid, key=lambda name: valid[name].risk_adjusted_cost_kr)
-    chosen = [replace(task, duration_minutes=60) for task in candidates[source]]
+    chosen = candidates[source]
     # Publish the coherent trajectory associated with the selected policy. The
     # score attributes retain all three counterfactual outcomes.
     return ScenarioPlan(
@@ -472,7 +475,8 @@ def score_realized_interval(
     cost = imported * import_price - exported * export_price + flow.drawn_kwh * BATTERY_WEAR_COST
     # Value remaining stored energy equally for both policies; without a
     # terminal value every discharge looks free and every charge looks harmful.
-    cost -= max(0.0, soc - floor) * max(0.0, replacement_price)
+    # A temporary hold changes dispatch, not the value of identical stored energy.
+    cost -= max(0.0, soc - capacity * min_soc / 100) * max(0.0, replacement_price)
     return RealizedIntervalScore(
         action=action,
         cost_kr=round(cost, 5),
